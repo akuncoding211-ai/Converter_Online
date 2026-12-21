@@ -26,24 +26,24 @@ export interface ProfileMeta {
 export const QUALITY_PROFILES: ProfileMeta[] = [
   {
     id: 'hemat',
-    label: 'Hemat Pintar',
-    hint: 'Ukuran ~35% lebih ringan, tetap tajam untuk durasi 5+ jam',
-    crf: 27,
-    preset: 'fast',
+    label: 'Ringan Jernih',
+    hint: 'Ukuran ~40% lebih kecil tanpa mengurangi kejernihan suara & gambar (default)',
+    crf: 28,
+    preset: 'veryfast',
   },
   {
     id: 'seimbang',
     label: 'Seimbang',
-    hint: 'Kualitas & ukuran terbaik (rekomendasi utama)',
-    crf: 23,
+    hint: 'Detail ekstra tinggi dengan ukuran tetap terkendali',
+    crf: 25,
     preset: 'veryfast',
   },
   {
     id: 'tinggi',
     label: 'Kualitas Tinggi',
-    hint: 'Detail gambar maksimal & audio lebih jernih',
-    crf: 20,
-    preset: 'medium',
+    hint: 'Bitrate penuh mendekati sumber asli (file lebih besar)',
+    crf: 21,
+    preset: 'fast',
   },
 ];
 
@@ -54,56 +54,56 @@ const VIDEO_BITRATE_TABLE: Record<
 > = {
   mp4: {
     '1080p': {
-      hemat: { v: 2200, a: 128 },
-      seimbang: { v: 3600, a: 160 },
-      tinggi: { v: 5500, a: 192 },
-    },
-    '720p': {
-      hemat: { v: 1150, a: 128 },
-      seimbang: { v: 1900, a: 160 },
-      tinggi: { v: 2800, a: 192 },
-    },
-    '480p': {
-      hemat: { v: 600, a: 96 },
-      seimbang: { v: 950, a: 128 },
-      tinggi: { v: 1450, a: 160 },
-    },
-    '360p': {
-      hemat: { v: 360, a: 80 },
-      seimbang: { v: 520, a: 96 },
-      tinggi: { v: 800, a: 128 },
-    },
-    original: {
-      hemat: { v: 1800, a: 128 },
-      seimbang: { v: 2900, a: 160 },
-      tinggi: { v: 4500, a: 192 },
-    },
-  },
-  webm: {
-    '1080p': {
-      hemat: { v: 1600, a: 112 },
-      seimbang: { v: 2600, a: 128 },
-      tinggi: { v: 4000, a: 160 },
+      hemat: { v: 1550, a: 96 },
+      seimbang: { v: 2500, a: 128 },
+      tinggi: { v: 4200, a: 192 },
     },
     '720p': {
       hemat: { v: 850, a: 96 },
-      seimbang: { v: 1400, a: 128 },
-      tinggi: { v: 2100, a: 160 },
+      seimbang: { v: 1350, a: 128 },
+      tinggi: { v: 2300, a: 160 },
     },
     '480p': {
       hemat: { v: 450, a: 80 },
       seimbang: { v: 700, a: 96 },
-      tinggi: { v: 1050, a: 128 },
+      tinggi: { v: 1150, a: 128 },
     },
     '360p': {
-      hemat: { v: 270, a: 64 },
+      hemat: { v: 260, a: 64 },
       seimbang: { v: 400, a: 80 },
-      tinggi: { v: 600, a: 96 },
+      tinggi: { v: 650, a: 96 },
     },
     original: {
-      hemat: { v: 1300, a: 96 },
+      hemat: { v: 1250, a: 96 },
       seimbang: { v: 2100, a: 128 },
-      tinggi: { v: 3300, a: 160 },
+      tinggi: { v: 3600, a: 160 },
+    },
+  },
+  webm: {
+    '1080p': {
+      hemat: { v: 1150, a: 96 },
+      seimbang: { v: 1850, a: 112 },
+      tinggi: { v: 3100, a: 128 },
+    },
+    '720p': {
+      hemat: { v: 620, a: 80 },
+      seimbang: { v: 1000, a: 96 },
+      tinggi: { v: 1650, a: 128 },
+    },
+    '480p': {
+      hemat: { v: 330, a: 64 },
+      seimbang: { v: 520, a: 80 },
+      tinggi: { v: 820, a: 96 },
+    },
+    '360p': {
+      hemat: { v: 200, a: 64 },
+      seimbang: { v: 310, a: 64 },
+      tinggi: { v: 480, a: 80 },
+    },
+    original: {
+      hemat: { v: 950, a: 80 },
+      seimbang: { v: 1550, a: 96 },
+      tinggi: { v: 2500, a: 128 },
     },
   },
 };
@@ -116,7 +116,7 @@ export function estimateDownloadSize(params: {
   profile?: QualityProfile;
 }): SizeEstimate {
   const safeDuration = Math.max(1, Math.min(86_400 * 3, Math.round(params.durationSec || 0)));
-  const profile: QualityProfile = params.profile ?? 'seimbang';
+  const profile: QualityProfile = params.profile ?? 'hemat';
   const format = params.format;
 
   let videoKbps = 0;
@@ -130,15 +130,25 @@ export function estimateDownloadSize(params: {
     overheadFactor = 1.005;
     qualityNote = 'Audio tanpa kompresi (PCM lossless). Ukuran sangat besar untuk durasi panjang.';
   } else if (format === 'mp3' || format === 'm4a') {
-    const parsedBitrate = Number(params.audioBitrate) || (format === 'm4a' ? 160 : 192);
-    audioKbps = parsedBitrate;
-    overheadFactor = format === 'mp3' ? 1.015 : 1.02;
+    const requested = Number(params.audioBitrate) || (format === 'm4a' ? 128 : 128);
+    // Joint-stereo VBR effective average matches compact online converters
+    audioKbps =
+      format === 'mp3'
+        ? requested >= 320
+          ? 320
+          : requested >= 256
+            ? 195
+            : requested >= 192
+              ? 155
+              : 118
+        : requested;
+    overheadFactor = format === 'mp3' ? 1.01 : 1.015;
     qualityNote =
-      parsedBitrate >= 256
-        ? 'Audio jernih mendekati kualitas studio.'
-        : parsedBitrate >= 192
-          ? 'Keseimbangan terbaik antara kejernihan suara dan ukuran ringkas.'
-          : 'Ukuran sangat hemat untuk podcast, kajian, atau audio 5+ jam.';
+      requested >= 256
+        ? 'Audio detail tinggi dengan ukuran efisien.'
+        : requested >= 192
+          ? 'VBR jernih setara 192 kbps namun lebih hemat ruang.'
+          : 'VBR ringan & jernih—ideal untuk musik, kajian, dan durasi panjang.';
   } else {
     const resKey = (
       params.videoResolution === '1080p' ||

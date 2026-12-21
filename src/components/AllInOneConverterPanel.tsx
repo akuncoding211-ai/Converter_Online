@@ -91,10 +91,10 @@ function formatClock(seconds: number | null | undefined): string | null {
 export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelProps) {
   const [urlInput, setUrlInput] = useState('');
   const [format, setFormat] = useState<ApiFormat>('mp4');
-  const [bitrate, setBitrate] = useState<AudioBitrate>('192');
+  const [bitrate, setBitrate] = useState<AudioBitrate>('128');
   const [videoRes, setVideoRes] = useState('720p');
   const [tiktokMp3Bitrate, setTiktokMp3Bitrate] = useState<AudioBitrate | 'original'>('original');
-  const [qualityProfile, setQualityProfile] = useState<QualityProfile>('seimbang');
+  const [qualityProfile, setQualityProfile] = useState<QualityProfile>('hemat');
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
@@ -116,6 +116,7 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
         format,
         bitrate,
         quality: videoRes,
+        profile: qualityProfile,
         title: media.title,
       })
     : '';
@@ -161,7 +162,7 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
 
       const inspected = data as InspectedMedia;
       const detectedDur = inspected.durationSec && inspected.durationSec > 0 ? inspected.durationSec : null;
-      const nextProfile: QualityProfile = detectedDur && detectedDur >= 3600 ? 'hemat' : 'seimbang';
+      const nextProfile: QualityProfile = 'hemat';
 
       setMedia(inspected);
       setQualityProfile(nextProfile);
@@ -208,6 +209,7 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                 format,
                 bitrate,
                 quality: videoRes,
+                profile: nextProfile,
                 title: inspected.title,
               }),
         thumbnailUrl: inspected.thumbnailUrl,

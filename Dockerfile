@@ -22,6 +22,7 @@ ENV NODE_ENV=production \
     PORT=3000 \
     FREE_TIER_SAFE=true \
     YTDLP_BIN=/usr/local/bin/yt-dlp \
+    XDG_CACHE_HOME=/tmp/.cache \
     MAX_UPLOAD_MB=50 \
     FFMPEG_THREADS=1 \
     MAX_CONCURRENT_JOBS=1 \

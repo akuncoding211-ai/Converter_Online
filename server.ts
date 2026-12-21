@@ -446,10 +446,14 @@ function decodeHtmlEntities(input: string): string {
   return input
     .replace(/&amp;/g, '&')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/g, "'")
+    .replace(/&apos;|&#39;|&#0*39;|&#x0*27;/gi, "'")
+    .replace(/&nbsp;|&#xa0;|&#160;/gi, ' ')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code < 1114111 ? String.fromCodePoint(code) : '';
+    })
     .replace(/&#(\d+);/g, (_, num) => {
       const code = Number(num);
       return Number.isFinite(code) && code > 0 && code < 1114111 ? String.fromCodePoint(code) : '';
@@ -486,18 +490,54 @@ function sanitizeTitleFilename(rawTitle: string, ext: string): { display: string
 
 function extractMetaTag(html: string, propertyName: string): string | null {
   const re1 = new RegExp(
-    `<meta[^>]+(?:property|name|itemprop)=["']${propertyName}["'][^>]+content=["']([^"']{1,400})["']`,
+    `<meta[^>]+(?:property|name|itemprop)=["']${propertyName}["'][^>]+content=["']([^"']{1,2000})["']`,
     'i'
   );
   const m1 = html.match(re1);
   if (m1?.[1]) return decodeHtmlEntities(m1[1].trim());
 
   const re2 = new RegExp(
-    `<meta[^>]+content=["']([^"']{1,400})["'][^>]+(?:property|name|itemprop)=["']${propertyName}["']`,
+    `<meta[^>]+content=["']([^"']{1,2000})["'][^>]+(?:property|name|itemprop)=["']${propertyName}["']`,
     'i'
   );
   const m2 = html.match(re2);
   return m2?.[1] ? decodeHtmlEntities(m2[1].trim()) : null;
+}
+
+async function fetchOpenGraphMeta(targetUrl: string): Promise<{
+  title: string | null;
+  image: string | null;
+  durationSec: number | null;
+}> {
+  try {
+    const resp = await fetch(targetUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; KlipKonvert/1.0)',
+        Accept: 'text/html',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok || !(resp.headers.get('content-type') || '').includes('text/html')) {
+      return { title: null, image: null, durationSec: null };
+    }
+    const text = (await resp.text()).slice(0, 350_000);
+    const ogTitle = extractMetaTag(text, 'og:title');
+    const ogImage =
+      extractMetaTag(text, 'og:image') ||
+      extractMetaTag(text, 'og:image:url') ||
+      extractMetaTag(text, 'twitter:image');
+    const ogDur = extractMetaTag(text, 'video:duration') || extractMetaTag(text, 'duration');
+    const numDur = ogDur ? safePositiveNumber(ogDur) ?? parseIsoDurationToSeconds(ogDur) : null;
+    return {
+      title: ogTitle,
+      image: isAllowedThumbnailUrl(ogImage),
+      durationSec: numDur,
+    };
+  } catch {
+    return { title: null, image: null, durationSec: null };
+  }
 }
 
 function buildActiveLoaderEndpoints(encodedUrl: string) {
@@ -632,7 +672,7 @@ async function fetchYtDlpInfo(videoUrl: string): Promise<{
 
   try {
     const { stdout } = await execFileAsync(bin, args, {
-      timeout: 18_000,
+      timeout: FREE_TIER_SAFE ? 30_000 : 20_000,
       maxBuffer: 4 * 1024 * 1024,
     });
     const data = JSON.parse(stdout) as Record<string, unknown>;
@@ -710,9 +750,9 @@ const MIME_BY_FORMAT: Record<string, string> = {
 };
 
 const PROFILE_CONFIG: Record<string, { crf: string; preset: string; vp9Crf: string }> = {
-  hemat: { crf: '27', preset: 'veryfast', vp9Crf: '36' },
-  seimbang: { crf: '23', preset: 'veryfast', vp9Crf: '32' },
-  tinggi: { crf: '20', preset: FREE_TIER_SAFE ? 'fast' : 'medium', vp9Crf: '27' },
+  hemat: { crf: '28', preset: 'veryfast', vp9Crf: '37' },
+  seimbang: { crf: '25', preset: 'veryfast', vp9Crf: '34' },
+  tinggi: { crf: '21', preset: FREE_TIER_SAFE ? 'fast' : 'medium', vp9Crf: '29' },
 };
 
 function resolveDistDir(): string {
@@ -1006,42 +1046,20 @@ async function createApp() {
           }
           metadataSource = 'opengraph';
         }
-        // Fallback OpenGraph if yt-dlp lacked thumbnail or failed
+        // Fallback OpenGraph if yt-dlp lacked thumbnail or failed (e.g. cold Render Free Tier CPU)
         if (!thumbnailUrl || metadataSource === 'parsed') {
-          try {
-            const resp = await fetch(canonicalUrl, {
-              method: 'GET',
-              redirect: 'follow',
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (compatible; KlipKonvert/1.0)',
-                Accept: 'text/html',
-              },
-              signal: AbortSignal.timeout(6000),
-            });
-            if (resp.ok && (resp.headers.get('content-type') || '').includes('text/html')) {
-              const text = (await resp.text()).slice(0, 200_000);
-              const ogTitle = extractMetaTag(text, 'og:title');
-              const ogImage = extractMetaTag(text, 'og:image');
-              const ogDur = extractMetaTag(text, 'video:duration') || extractMetaTag(text, 'duration');
-              if (metadataSource === 'parsed' && ogTitle && !/^facebook$/i.test(ogTitle) && !/log in/i.test(ogTitle)) {
-                title = cleanFacebookTitle(ogTitle);
-                metadataSource = 'opengraph';
-              }
-              if (!durationSec && ogDur) {
-                const numDur = safePositiveNumber(ogDur) ?? parseIsoDurationToSeconds(ogDur);
-                if (numDur) {
-                  durationSec = numDur;
-                  durationSource = 'page';
-                }
-              }
-              const safeOgImage = isAllowedThumbnailUrl(ogImage);
-              if (!thumbnailUrl && safeOgImage) {
-                setCachedThumbnail(canonicalUrl, safeOgImage);
-                thumbnailUrl = `/api/media-thumbnail?url=${encodedUrl}`;
-              }
-            }
-          } catch {
-            // fallback kept
+          const og = await fetchOpenGraphMeta(canonicalUrl);
+          if (metadataSource === 'parsed' && og.title && !/^facebook$/i.test(og.title) && !/log in/i.test(og.title)) {
+            title = cleanFacebookTitle(og.title);
+            metadataSource = 'opengraph';
+          }
+          if (!durationSec && og.durationSec) {
+            durationSec = og.durationSec;
+            durationSource = 'page';
+          }
+          if (!thumbnailUrl && og.image) {
+            setCachedThumbnail(canonicalUrl, og.image);
+            thumbnailUrl = `/api/media-thumbnail?url=${encodedUrl}`;
           }
         }
       } else if (platform === 'vimeo') {
@@ -1226,8 +1244,33 @@ async function createApp() {
         args.push('--cookies', cookiesFile);
       }
 
+      const rawProfile = typeof req.query.profile === 'string' ? req.query.profile.trim() : 'hemat';
+      const safeProfile = QUALITY_PROFILES.has(rawProfile) ? rawProfile : 'hemat';
+
       if (rawFormat === 'mp3') {
-        args.push('-x', '--audio-format', 'mp3', '--audio-quality', `${safeBitrate}K`);
+        // Joint-stereo VBR LAME matches online converters: crisp transparent sound at ~35-40% smaller size
+        if (safeBitrate === '320') {
+          args.push(
+            '-x',
+            '--audio-format',
+            'mp3',
+            '--audio-quality',
+            '320K',
+            '--postprocessor-args',
+            'ExtractAudio+ffmpeg_o:-joint_stereo 1'
+          );
+        } else {
+          const vbrQ = safeBitrate === '256' ? '2' : safeBitrate === '192' ? '4' : '5';
+          args.push(
+            '-x',
+            '--audio-format',
+            'mp3',
+            '--audio-quality',
+            vbrQ,
+            '--postprocessor-args',
+            'ExtractAudio+ffmpeg_o:-joint_stereo 1'
+          );
+        }
       } else if (rawFormat === 'mp4') {
         const maxH =
           safeQuality === '1080p'
@@ -1237,11 +1280,36 @@ async function createApp() {
               : safeQuality === '360p'
                 ? 360
                 : 720;
+        const maxTbr =
+          safeProfile === 'hemat'
+            ? maxH === 1080
+              ? 2000
+              : maxH === 480
+                ? 600
+                : maxH === 360
+                  ? 350
+                  : 1100
+            : safeProfile === 'seimbang'
+              ? maxH === 1080
+                ? 3000
+                : maxH === 480
+                  ? 900
+                  : maxH === 360
+                    ? 500
+                    : 1650
+              : 0;
+        const maxAbr = safeProfile === 'hemat' ? 96 : safeProfile === 'seimbang' ? 128 : 192;
+        const formatSelector =
+          maxTbr > 0
+            ? `bestvideo[height<=${maxH}][fps<=30][tbr<=${maxTbr}][ext=mp4]+bestaudio[abr<=${maxAbr}][ext=m4a]/bestvideo[height<=${maxH}][fps<=30][tbr<=${maxTbr}]+bestaudio[abr<=${maxAbr}]/best[height<=${maxH}][tbr<=${maxTbr + maxAbr}][ext=mp4]/bestvideo[height<=${maxH}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxH}][ext=mp4]/best[ext=mp4]/best`
+            : `bestvideo[height<=${maxH}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxH}][ext=mp4]/best[ext=mp4]/best`;
         args.push(
           '-f',
-          `bestvideo[height<=${maxH}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxH}][ext=mp4]/best[ext=mp4]/best`,
+          formatSelector,
           '--merge-output-format',
-          'mp4'
+          'mp4',
+          '--postprocessor-args',
+          'Merger+ffmpeg_o:-movflags +faststart'
         );
       } else if (rawFormat === 'webm') {
         const maxH =
@@ -1252,9 +1320,10 @@ async function createApp() {
               : safeQuality === '360p'
                 ? 360
                 : 720;
+        const maxAbr = safeProfile === 'hemat' ? 96 : 128;
         args.push(
           '-f',
-          `bestvideo[height<=${maxH}][ext=webm]+bestaudio[ext=webm]/best[height<=${maxH}]/best`,
+          `bestvideo[height<=${maxH}][fps<=30][ext=webm]+bestaudio[abr<=${maxAbr}][ext=webm]/bestvideo[height<=${maxH}][ext=webm]+bestaudio[ext=webm]/best[height<=${maxH}]/best`,
           '--remux-video',
           'webm'
         );
@@ -1343,6 +1412,12 @@ async function createApp() {
       if (safe) {
         setCachedThumbnail(canonicalUrl, safe);
         imgUrl = safe;
+      } else {
+        const og = await fetchOpenGraphMeta(canonicalUrl);
+        if (og.image) {
+          setCachedThumbnail(canonicalUrl, og.image);
+          imgUrl = og.image;
+        }
       }
     }
 

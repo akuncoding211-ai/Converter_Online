@@ -89,6 +89,7 @@ export function buildDirectDownloadUrl(params: {
   format: ApiFormat;
   bitrate: AudioBitrate;
   quality: string;
+  profile?: string;
   title?: string;
 }): string {
   const qs = new URLSearchParams({
@@ -96,6 +97,7 @@ export function buildDirectDownloadUrl(params: {
     format: params.format,
     bitrate: params.bitrate,
     quality: params.quality,
+    profile: params.profile || 'hemat',
   });
   if (params.title && params.title.trim()) {
     qs.set('title', params.title.trim().slice(0, 140));

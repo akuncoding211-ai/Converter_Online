@@ -67,8 +67,8 @@ export function SizeEstimatorCard({
             {format.toUpperCase()}
             {' · '}
             {format === 'mp3'
-              ? `${audioBitrate} kbps`
-              : `${videoRes} (${profile === 'hemat' ? 'Hemat Pintar' : profile === 'tinggi' ? 'Kualitas Tinggi' : 'Seimbang'})`}
+              ? `${audioBitrate} kbps (VBR jernih)`
+              : `${videoRes} (${profile === 'hemat' ? 'Ringan Jernih' : profile === 'tinggi' ? 'Kualitas Tinggi' : 'Seimbang'})`}
             {' · '}
             <span className="font-mono-tabular font-medium text-[#111827]">
               Durasi {formatDurationLong(safeSec)}
