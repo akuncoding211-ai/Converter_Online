@@ -24,7 +24,7 @@ const MAX_UPLOAD_MB = Math.max(
 const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
 const DIRECT_MAX_MB = Math.max(
   20,
-  Math.min(500, Number(process.env.DIRECT_MAX_MB) || (FREE_TIER_SAFE ? 60 : 250))
+  Math.min(500, Number(process.env.DIRECT_MAX_MB) || (FREE_TIER_SAFE ? 150 : 300))
 );
 const FFMPEG_THREADS = Math.max(1, Math.min(4, Number(process.env.FFMPEG_THREADS) || (FREE_TIER_SAFE ? 1 : 2)));
 const FFMPEG_TIMEOUT_MS = FREE_TIER_SAFE ? 8 * 60 * 1000 : 15 * 60 * 1000;
@@ -51,22 +51,84 @@ fs.mkdirSync(TEMP_DIR, { recursive: true });
 const LOADER_BASE = 'https://loader.to/api';
 const LEGACY_CONVERT2MP3_BASE = 'https://convert2mp3s.com/api';
 
+const YTDLP_DOWNLOAD_PATH = path.resolve(TEMP_DIR, 'yt-dlp');
+const YTDLP_OFFICIAL_RELEASE_URL =
+  'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
+
 function resolveYtDlpBin(): string | null {
   const candidates = [
     process.env.YTDLP_BIN,
     '/usr/local/bin/yt-dlp',
     '/usr/bin/yt-dlp',
     '/tmp/yt-dlp',
+    YTDLP_DOWNLOAD_PATH,
   ].filter((p): p is string => Boolean(p && p.trim()));
 
   for (const candidate of candidates) {
     try {
-      if (fs.existsSync(candidate)) return candidate;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).size > 1_000_000) {
+        return candidate;
+      }
     } catch {
       // continue
     }
   }
   return null;
+}
+
+let ytDlpBootstrapPromise: Promise<string | null> | null = null;
+
+async function ensureYtDlpBin(): Promise<string | null> {
+  const existing = resolveYtDlpBin();
+  if (existing) return existing;
+
+  if (process.platform !== 'linux' || process.arch !== 'x64') {
+    return null;
+  }
+
+  if (!ytDlpBootstrapPromise) {
+    ytDlpBootstrapPromise = (async () => {
+      const partPath = path.resolve(TEMP_DIR, 'yt-dlp.part');
+      if (!partPath.startsWith(TEMP_DIR + path.sep) || !YTDLP_DOWNLOAD_PATH.startsWith(TEMP_DIR + path.sep)) {
+        return null;
+      }
+      try {
+        console.log('Bootstrapping yt-dlp_linux binary into TEMP_DIR...');
+        const resp = await fetch(YTDLP_OFFICIAL_RELEASE_URL, {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(45_000),
+        });
+        if (!resp.ok || !resp.body) {
+          return null;
+        }
+        const fileStream = fs.createWriteStream(partPath, { mode: 0o755 });
+        const nodeReadable = Readable.fromWeb(resp.body as Parameters<typeof Readable.fromWeb>[0]);
+        await new Promise<void>((resolve, reject) => {
+          nodeReadable.pipe(fileStream);
+          fileStream.on('finish', () => fileStream.close(() => resolve()));
+          fileStream.on('error', reject);
+          nodeReadable.on('error', reject);
+        });
+        const stat = fs.statSync(partPath);
+        if (stat.size < 10 * 1024 * 1024) {
+          safeUnlink(partPath);
+          return null;
+        }
+        fs.chmodSync(partPath, 0o755);
+        fs.renameSync(partPath, YTDLP_DOWNLOAD_PATH);
+        console.log(`yt-dlp_linux bootstrapped (${Math.round(stat.size / (1024 * 1024))} MB)`);
+        return YTDLP_DOWNLOAD_PATH;
+      } catch (err) {
+        safeUnlink(partPath);
+        console.error('Failed to bootstrap yt-dlp_linux:', err instanceof Error ? err.message : 'unknown');
+        return null;
+      } finally {
+        ytDlpBootstrapPromise = null;
+      }
+    })();
+  }
+
+  return ytDlpBootstrapPromise;
 }
 
 function getOptionalCookiesFile(): string | null {
@@ -238,7 +300,7 @@ function sweepStaleTempFiles(maxAgeMs = 20 * 60 * 1000) {
     const now = Date.now();
     const entries = fs.readdirSync(TEMP_DIR);
     for (const name of entries) {
-      if (name === 'yt-cookies.txt') continue;
+      if (name === 'yt-cookies.txt' || name === 'yt-dlp' || name === 'yt-dlp.part') continue;
       const fullPath = path.resolve(TEMP_DIR, name);
       if (!fullPath.startsWith(TEMP_DIR + path.sep)) continue;
       try {
@@ -663,7 +725,7 @@ async function fetchYtDlpInfo(videoUrl: string): Promise<{
   durationSec?: number;
   thumbnail?: string;
 } | null> {
-  const bin = resolveYtDlpBin();
+  const bin = await ensureYtDlpBin();
   if (!bin) return null;
   const cookiesFile = getOptionalCookiesFile();
   const args = ['--no-playlist', '--no-warnings', '--skip-download', '-j'];
@@ -1175,10 +1237,10 @@ async function createApp() {
       return;
     }
 
-    const bin = resolveYtDlpBin();
+    const bin = await ensureYtDlpBin();
     if (!bin) {
       res.status(503).json({
-        error: 'Mesin unduh langsung (yt-dlp) belum terpasang di server ini.',
+        error: 'Mesin pengunduh sedang tidak dapat dijangkau saat ini. Silakan coba beberapa saat lagi.',
       });
       return;
     }
@@ -1843,8 +1905,12 @@ async function createApp() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `KlipKonvert running on http://0.0.0.0:${PORT} (freeTierSafe=${FREE_TIER_SAFE}, ytDlp=${Boolean(resolveYtDlpBin())}, maxUploadMb=${MAX_UPLOAD_MB})`
+      `KlipKonvert running on http://0.0.0.0:${PORT} (freeTierSafe=${FREE_TIER_SAFE}, ytDlp=${Boolean(resolveYtDlpBin())}, maxUploadMb=${MAX_UPLOAD_MB}, directMaxMb=${DIRECT_MAX_MB})`
     );
+    // Warm up yt-dlp asynchronously in background if missing (non-blocking for Render healthcheck)
+    if (!resolveYtDlpBin()) {
+      void ensureYtDlpBin();
+    }
   });
 
   const shutdown = () => {

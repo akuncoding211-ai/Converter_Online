@@ -461,7 +461,68 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                 />
               )}
 
-              <div className="mt-3 flex items-center justify-between gap-3 text-xs">
+              {/* Duration & Estimated Download Size directly below the thumbnail */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-lg bg-[#F6F7F9] px-3.5 py-2.5 text-xs">
+                <div className="flex items-center gap-1.5 text-slate-700">
+                  <Clock className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                  <span>Durasi:</span>
+                  <span className="font-mono-tabular font-semibold text-[#111827]">
+                    {durationSec ? formatDurationLong(durationSec) : 'Tidak terbaca'}
+                  </span>
+                </div>
+
+                {durationSec && !isTikTokWithDirect && (
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono-tabular text-[11px] text-slate-600">
+                    <span>
+                      MP3:{' '}
+                      <strong className="text-[#111827]">
+                        ~{formatBytes(
+                          estimateDownloadSize({
+                            durationSec,
+                            format: 'mp3',
+                            audioBitrate: bitrate,
+                            profile: qualityProfile,
+                          }).estimatedBytes
+                        )}
+                      </strong>
+                    </span>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                    <span>
+                      MP4:{' '}
+                      <strong className="text-[#111827]">
+                        ~{formatBytes(
+                          estimateDownloadSize({
+                            durationSec,
+                            format: 'mp4',
+                            videoResolution: videoRes,
+                            profile: qualityProfile,
+                          }).estimatedBytes
+                        )}
+                      </strong>
+                    </span>
+                  </div>
+                )}
+
+                {tiktok && (tiktok.hdSizeBytes || tiktok.playSizeBytes || tiktok.musicSizeBytes) && (
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono-tabular text-[11px] text-slate-600">
+                    {tiktok.musicSizeBytes ? (
+                      <span>
+                        MP3: <strong className="text-[#111827]">{formatBytes(tiktok.musicSizeBytes)}</strong>
+                      </span>
+                    ) : null}
+                    {(tiktok.hdSizeBytes || tiktok.playSizeBytes) && (
+                      <span>
+                        MP4:{' '}
+                        <strong className="text-[#111827]">
+                          {formatBytes((tiktok.hdSizeBytes ?? tiktok.playSizeBytes)!)}
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-2.5 flex items-center justify-between gap-3 text-xs">
                 {media.embedUrl ? (
                   <button
                     type="button"

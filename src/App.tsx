@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { AllInOneConverterPanel } from './components/AllInOneConverterPanel';
 import { FileConverterPanel } from './components/FileConverterPanel';
 import { HistoryDrawer } from './components/HistoryDrawer';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { STUDIO_BANNER_IMAGE } from './lib/converterApi';
 import type { ActiveTab, HistoryItem } from './types';
 
@@ -83,13 +85,16 @@ export default function App() {
             ))}
           </nav>
 
-          <button
-            type="button"
-            onClick={() => setHistoryOpen(true)}
-            className="rounded-lg bg-[#0F172A] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
-          >
-            Riwayat{history.length > 0 ? ` (${history.length})` : ''}
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <PWAInstallButton />
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+              className="rounded-lg bg-[#0F172A] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              Riwayat{history.length > 0 ? ` (${history.length})` : ''}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -160,6 +165,7 @@ export default function App() {
         onRemove={handleRemoveHistory}
         onClearAll={handleClearHistory}
       />
+      <OfflineIndicator />
     </div>
   );
 }
