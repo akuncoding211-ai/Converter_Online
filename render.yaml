@@ -18,7 +18,7 @@ services:
       - key: MAX_UPLOAD_MB
         value: "50"
       - key: DIRECT_MAX_MB
-        value: "150"
+        value: "280"
       - key: FFMPEG_THREADS
         value: "1"
       - key: MAX_CONCURRENT_JOBS

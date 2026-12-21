@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -39,10 +39,27 @@ interface AllInOneConverterPanelProps {
 }
 
 const FORMAT_OPTIONS: { value: ApiFormat; label: string }[] = [
+  { value: 'm4a', label: 'M4A' },
   { value: 'mp3', label: 'MP3' },
   { value: 'mp4', label: 'MP4' },
   { value: 'webm', label: 'WEBM' },
 ];
+
+interface JobProgressState {
+  jobId: string;
+  phase: 'preparing' | 'downloading' | 'converting' | 'ready' | 'error' | 'cancelled';
+  percent: number;
+  message: string;
+  speed: string | null;
+  eta: string | null;
+  downloaded: string | null;
+  total: string | null;
+  filename: string | null;
+  sizeBytes: number | null;
+  fileUrl: string | null;
+  code: string | null;
+  error: string | null;
+}
 
 const VIDEO_RES_OPTIONS = [
   { value: '1080p', label: '1080p' },
@@ -99,16 +116,32 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
   const [downloading, setDownloading] = useState(false);
   const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<{ code?: string; message: string } | null>(null);
+  const [jobProgress, setJobProgress] = useState<JobProgressState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [media, setMedia] = useState<InspectedMedia | null>(null);
   const [showEmbedPreview, setShowEmbedPreview] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
+  const triggeredDownloadJobRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      eventSourceRef.current?.close();
+      eventSourceRef.current = null;
+    };
+  }, []);
 
   const detectedLabel = useMemo(() => detectPlatformLabel(urlInput), [urlInput]);
   const isTikTokWithDirect = Boolean(media?.platform === 'tiktok' && media.tiktok);
   const durationSec = media?.durationSec && media.durationSec > 0 ? media.durationSec : null;
   const durationClock = formatClock(durationSec);
-  const qualityLabel = format === 'mp3' ? `${bitrate} kbps` : videoRes;
+  const qualityLabel =
+    format === 'mp3'
+      ? `${bitrate} kbps`
+      : format === 'm4a'
+        ? 'Audio asli'
+        : videoRes;
 
   const directDownloadUrl = media
     ? buildDirectDownloadUrl({
@@ -140,6 +173,11 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
       return;
     }
 
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
+    activeJobIdRef.current = null;
+    setDownloading(false);
+    setJobProgress(null);
     setLoading(true);
     setError(null);
     setDownloadError(null);
@@ -221,52 +259,142 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
     }
   }
 
+  function closeActiveStream() {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+  }
+
+  async function handleCancelDownload() {
+    const jobId = activeJobIdRef.current;
+    closeActiveStream();
+    activeJobIdRef.current = null;
+    setDownloading(false);
+    setJobProgress(null);
+    setDownloadStatus('Unduhan dibatalkan.');
+    if (jobId) {
+      try {
+        await fetch(`/api/direct-jobs/${jobId}`, { method: 'DELETE' });
+      } catch {
+        // ignore cancel network errors
+      }
+    }
+  }
+
   async function handleDirectDownload() {
     if (!media || downloading) return;
+    closeActiveStream();
+    triggeredDownloadJobRef.current = null;
     setDownloading(true);
     setDownloadError(null);
-    setDownloadStatus('Menyiapkan file langsung dari server (bebas iklan)...');
+    setDownloadStatus(null);
+    setJobProgress({
+      jobId: '',
+      phase: 'preparing',
+      percent: 2,
+      message: 'Memulai pekerjaan unduhan di server...',
+      speed: null,
+      eta: null,
+      downloaded: null,
+      total: null,
+      filename: null,
+      sizeBytes: null,
+      fileUrl: null,
+      code: null,
+      error: null,
+    });
 
     try {
-      const response = await fetch(directDownloadUrl);
-      if (!response.ok) {
-        let errMessage = 'Gagal menyiapkan unduhan langsung dari server.';
-        let errCode: string | undefined;
-        try {
-          const payload = (await response.json()) as { error?: string; code?: string };
-          if (payload?.error) errMessage = payload.error;
-          if (payload?.code) errCode = payload.code;
-        } catch {
-          // ignore non-JSON
-        }
-        setDownloadError({ code: errCode, message: errMessage });
-        setDownloadStatus(null);
+      const response = await fetch('/api/direct-jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: media.url,
+          format,
+          bitrate,
+          quality: videoRes,
+          profile: qualityProfile,
+          title: media.title,
+        }),
+      });
+
+      const payload = (await response.json()) as { jobId?: string; error?: string; code?: string };
+      if (!response.ok || !payload.jobId) {
+        setDownloadError({
+          code: payload?.code,
+          message: payload?.error || 'Gagal memulai proses unduhan di server.',
+        });
+        setJobProgress(null);
+        setDownloading(false);
         return;
       }
 
-      const headerFilename = response.headers.get('X-Download-Filename');
-      const finalFilename = headerFilename
-        ? decodeURIComponent(headerFilename)
-        : formatPreviewFilename(media.title, format);
-      const blob = await response.blob();
-      const objectUrl = URL.createObjectURL(blob);
+      const jobId = payload.jobId;
+      activeJobIdRef.current = jobId;
 
-      const link = document.createElement('a');
-      link.href = objectUrl;
-      link.download = finalFilename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+      const source = new EventSource(`/api/direct-jobs/${jobId}/events`);
+      eventSourceRef.current = source;
 
-      setDownloadStatus(`Berhasil mengunduh "${finalFilename}" (${formatBytes(blob.size)})`);
+      source.onmessage = (event) => {
+        try {
+          const state = JSON.parse(event.data) as JobProgressState;
+          setJobProgress(state);
+
+          if (state.phase === 'ready' && state.fileUrl) {
+            closeActiveStream();
+            activeJobIdRef.current = null;
+            setDownloading(false);
+
+            if (triggeredDownloadJobRef.current !== state.jobId) {
+              triggeredDownloadJobRef.current = state.jobId;
+              const link = document.createElement('a');
+              link.href = state.fileUrl;
+              if (state.filename) link.download = state.filename;
+              document.body.appendChild(link);
+              link.click();
+              document.body.removeChild(link);
+            }
+
+            const sizeText = state.sizeBytes ? ` (${formatBytes(state.sizeBytes)})` : '';
+            setDownloadStatus(
+              `Selesai! Mengunduh "${state.filename || formatPreviewFilename(media.title, format)}"${sizeText}`
+            );
+          } else if (state.phase === 'error') {
+            closeActiveStream();
+            activeJobIdRef.current = null;
+            setDownloading(false);
+            setDownloadError({
+              code: state.code || undefined,
+              message: state.error || 'Gagal menyiapkan unduhan langsung dari server.',
+            });
+          } else if (state.phase === 'cancelled') {
+            closeActiveStream();
+            activeJobIdRef.current = null;
+            setDownloading(false);
+          }
+        } catch {
+          // ignore malformed event chunk
+        }
+      };
+
+      source.onerror = () => {
+        if (eventSourceRef.current !== source) return;
+        closeActiveStream();
+        activeJobIdRef.current = null;
+        setDownloading(false);
+        setDownloadError({
+          message: 'Koneksi progres terputus dari server. Silakan coba unduh ulang.',
+        });
+      };
     } catch {
-      setDownloadError({
-        message: 'Koneksi terputus saat mengunduh file. Silakan coba lagi.',
-      });
-      setDownloadStatus(null);
-    } finally {
+      closeActiveStream();
+      activeJobIdRef.current = null;
       setDownloading(false);
+      setJobProgress(null);
+      setDownloadError({
+        message: 'Tidak dapat menghubungi server. Periksa koneksi Anda lalu coba lagi.',
+      });
     }
   }
 
@@ -451,7 +579,7 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                 <MediaThumbnail
                   src={media.thumbnailUrl}
                   alt={media.title}
-                  isAudio={format === 'mp3' && !isTikTokWithDirect}
+                  isAudio={(format === 'mp3' || format === 'm4a') && !isTikTokWithDirect}
                   durationLabel={durationClock}
                   className={
                     isTikTokWithDirect
@@ -472,7 +600,20 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                 </div>
 
                 {durationSec && !isTikTokWithDirect && (
-                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono-tabular text-[11px] text-slate-600">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono-tabular text-[11px] text-slate-600">
+                    <span>
+                      M4A:{' '}
+                      <strong className="text-[#111827]">
+                        ~{formatBytes(
+                          estimateDownloadSize({
+                            durationSec,
+                            format: 'm4a',
+                            profile: qualityProfile,
+                          }).estimatedBytes
+                        )}
+                      </strong>
+                    </span>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
                     <span>
                       MP3:{' '}
                       <strong className="text-[#111827]">
@@ -714,7 +855,7 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <div>
                       <label className="mb-1.5 block text-xs font-medium text-slate-600">Format Keluaran</label>
-                      <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#F1F4F8] p-1">
+                      <div className="grid grid-cols-4 gap-1 rounded-lg bg-[#F1F4F8] p-1">
                         {FORMAT_OPTIONS.map((opt) => (
                           <button
                             key={opt.value}
@@ -723,8 +864,9 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                               setFormat(opt.value);
                               setDownloadStatus(null);
                               setDownloadError(null);
+                              setJobProgress(null);
                             }}
-                            className={`rounded-md px-2 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
+                            className={`rounded-md px-1.5 py-2 text-xs font-semibold transition-all whitespace-nowrap ${
                               format === opt.value
                                 ? 'bg-white text-[#111827] shadow-xs'
                                 : 'text-slate-600 hover:text-[#111827]'
@@ -738,9 +880,17 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
 
                     <div>
                       <label className="mb-1.5 block text-xs font-medium text-slate-600">
-                        {format === 'mp3' ? 'Bitrate Audio' : 'Target Resolusi'}
+                        {format === 'mp3'
+                          ? 'Bitrate Audio'
+                          : format === 'm4a'
+                            ? 'Mode Audio Asli'
+                            : 'Target Resolusi'}
                       </label>
-                      {format === 'mp3' ? (
+                      {format === 'm4a' ? (
+                        <div className="flex min-h-[40px] items-center rounded-lg border border-[#E2E6EC] bg-[#F8FAFC] px-3 py-2 text-[11px] leading-snug text-slate-600">
+                          Tanpa konversi ulang — paling cepat &amp; ukuran paling ringan.
+                        </div>
+                      ) : format === 'mp3' ? (
                         <div className="grid grid-cols-4 gap-1 rounded-lg bg-[#F1F4F8] p-1">
                           {AUDIO_BITRATES.map((b) => (
                             <button
@@ -784,6 +934,28 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                     </div>
                   </div>
 
+                  {format === 'mp3' && bitrate === '320' && durationSec && durationSec >= 3600 && (
+                    <p className="text-xs leading-relaxed text-slate-600">
+                      Untuk video berdurasi panjang,{' '}
+                      <button
+                        type="button"
+                        onClick={() => setFormat('m4a')}
+                        className="font-semibold text-[#111827] underline decoration-slate-400 underline-offset-2 hover:text-slate-700"
+                      >
+                        M4A (audio asli)
+                      </button>{' '}
+                      atau{' '}
+                      <button
+                        type="button"
+                        onClick={() => setBitrate('128')}
+                        className="font-semibold text-[#111827] underline decoration-slate-400 underline-offset-2 hover:text-slate-700"
+                      >
+                        MP3 128 kbps
+                      </button>{' '}
+                      selesai jauh lebih cepat dengan suara tetap jernih.
+                    </p>
+                  )}
+
                   <div className="rounded-lg bg-[#F6F7F9] px-4 py-3">
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-xs font-medium text-slate-600">
@@ -818,12 +990,13 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                       type="button"
                       onClick={() => void handleDirectDownload()}
                       disabled={downloading}
-                      className="inline-flex h-11 items-center gap-2 rounded-lg bg-[#0F172A] px-5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                      className="inline-flex h-11 items-center gap-2 rounded-lg bg-[#0F172A] px-5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-70 whitespace-nowrap shrink-0"
                     >
                       {downloading ? (
                         <>
                           <Loader2 className="h-4 w-4 animate-spin" />
-                          Menyiapkan File...
+                          Memproses{' '}
+                          <span className="font-mono-tabular">{jobProgress?.percent ?? 0}%</span>
                         </>
                       ) : (
                         <>
@@ -834,26 +1007,73 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy(`${window.location.origin}${directDownloadUrl}`, 'dl-copy')}
-                      className="inline-flex h-11 items-center gap-2 rounded-lg border border-[#D4DAE2] bg-white px-4 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
-                    >
-                      {copiedKey === 'dl-copy' ? (
-                        <>
-                          <Check className="h-4 w-4 text-emerald-600" />
-                          Disalin
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-4 w-4" />
-                          Salin Tautan
-                        </>
-                      )}
-                    </button>
+                    {downloading ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelDownload()}
+                        className="inline-flex h-11 items-center gap-2 rounded-lg border border-red-200 bg-white px-4 text-sm font-medium text-red-700 transition-colors hover:bg-red-50 whitespace-nowrap shrink-0"
+                      >
+                        <X className="h-4 w-4" />
+                        Batalkan
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(`${window.location.origin}${directDownloadUrl}`, 'dl-copy')}
+                        className="inline-flex h-11 items-center gap-2 rounded-lg border border-[#D4DAE2] bg-white px-4 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+                      >
+                        {copiedKey === 'dl-copy' ? (
+                          <>
+                            <Check className="h-4 w-4 text-emerald-600" />
+                            Disalin
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-4 w-4" />
+                            Salin Tautan
+                          </>
+                        )}
+                      </button>
+                    )}
                   </div>
 
-                  {downloadStatus && (
+                  {/* Live SSE Conversion Progress Bar */}
+                  {downloading && jobProgress && (
+                    <div
+                      className="rounded-lg border border-[#E2E6EC] bg-[#F8FAFC] p-4"
+                      role="progressbar"
+                      aria-valuenow={jobProgress.percent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label={jobProgress.message}
+                    >
+                      <div className="flex items-center justify-between gap-3 text-xs">
+                        <span className="font-medium text-[#111827]">{jobProgress.message}</span>
+                        <span className="font-mono-tabular font-semibold text-[#111827] shrink-0">
+                          {jobProgress.percent}%
+                        </span>
+                      </div>
+                      <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-[#E2E6EC]">
+                        <div
+                          className="h-full rounded-full bg-[#0F172A] transition-[width] duration-300 ease-out"
+                          style={{ width: `${Math.max(2, Math.min(100, jobProgress.percent))}%` }}
+                        />
+                      </div>
+                      {(jobProgress.speed || jobProgress.eta || jobProgress.downloaded || jobProgress.total) && (
+                        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-tabular text-[11px] text-slate-600">
+                          {jobProgress.downloaded && jobProgress.total && (
+                            <span>
+                              {jobProgress.downloaded} / {jobProgress.total}
+                            </span>
+                          )}
+                          {jobProgress.speed && <span>Kecepatan: {jobProgress.speed}</span>}
+                          {jobProgress.eta && <span>Sisa: {jobProgress.eta}</span>}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {downloadStatus && !downloading && (
                     <p className="text-xs font-medium text-emerald-700" role="status">
                       {downloadStatus}
                     </p>

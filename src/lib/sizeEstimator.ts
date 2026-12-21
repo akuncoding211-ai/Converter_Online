@@ -129,20 +129,24 @@ export function estimateDownloadSize(params: {
     audioKbps = 1411.2;
     overheadFactor = 1.005;
     qualityNote = 'Audio tanpa kompresi (PCM lossless). Ukuran sangat besar untuk durasi panjang.';
-  } else if (format === 'mp3' || format === 'm4a') {
-    const requested = Number(params.audioBitrate) || (format === 'm4a' ? 128 : 128);
+  } else if (format === 'm4a') {
+    // Direct audio-only stream copy (no re-encoding): typically ~66–96 kbps AAC-HE/AAC-LC on social platforms
+    const requested = Number(params.audioBitrate);
+    audioKbps = requested && params.audioBitrate ? requested : 80;
+    overheadFactor = 1.015;
+    qualityNote = 'Audio asli tanpa konversi ulang — paling cepat & tetap jernih.';
+  } else if (format === 'mp3') {
+    const requested = Number(params.audioBitrate) || 128;
     // Joint-stereo VBR effective average matches compact online converters
     audioKbps =
-      format === 'mp3'
-        ? requested >= 320
-          ? 320
-          : requested >= 256
-            ? 195
-            : requested >= 192
-              ? 155
-              : 118
-        : requested;
-    overheadFactor = format === 'mp3' ? 1.01 : 1.015;
+      requested >= 320
+        ? 320
+        : requested >= 256
+          ? 195
+          : requested >= 192
+            ? 155
+            : 118;
+    overheadFactor = 1.01;
     qualityNote =
       requested >= 256
         ? 'Audio detail tinggi dengan ukuran efisien.'
@@ -240,6 +244,14 @@ export interface ComparisonRow {
 export function buildFormatComparisonRows(durationSec: number, profile: QualityProfile): ComparisonRow[] {
   const isLong = durationSec >= 3600;
   return [
+    {
+      key: 'm4a-orig',
+      label: 'M4A Audio Asli',
+      format: 'm4a',
+      spec: 'Tercepat · tanpa ubah ulang',
+      estimate: estimateDownloadSize({ durationSec, format: 'm4a', profile }),
+      recommendedForLong: isLong,
+    },
     {
       key: 'mp3-128',
       label: 'MP3 128 kbps',

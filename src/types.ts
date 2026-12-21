@@ -1,6 +1,6 @@
 export type ActiveTab = 'all' | 'file';
 
-export type ApiFormat = 'mp3' | 'mp4' | 'webm';
+export type ApiFormat = 'mp3' | 'm4a' | 'mp4' | 'webm';
 export type FileOutputFormat = 'mp3' | 'mp4' | 'webm' | 'm4a' | 'wav';
 export type AudioBitrate = '320' | '256' | '192' | '128';
 export type VideoQuality = 'original' | '1080p' | '720p' | '480p' | '360p';

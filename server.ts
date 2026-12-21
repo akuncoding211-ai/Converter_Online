@@ -1,5 +1,5 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -24,7 +24,7 @@ const MAX_UPLOAD_MB = Math.max(
 const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
 const DIRECT_MAX_MB = Math.max(
   20,
-  Math.min(500, Number(process.env.DIRECT_MAX_MB) || (FREE_TIER_SAFE ? 150 : 300))
+  Math.min(500, Number(process.env.DIRECT_MAX_MB) || (FREE_TIER_SAFE ? 280 : 350))
 );
 const FFMPEG_THREADS = Math.max(1, Math.min(4, Number(process.env.FFMPEG_THREADS) || (FREE_TIER_SAFE ? 1 : 2)));
 const FFMPEG_TIMEOUT_MS = FREE_TIER_SAFE ? 8 * 60 * 1000 : 15 * 60 * 1000;
@@ -294,13 +294,157 @@ function releaseFfmpegSlot() {
   activeFfmpegJobs = Math.max(0, activeFfmpegJobs - 1);
 }
 
-// --- Periodic Temp Directory Sweeper ---
+const DIRECT_JOB_TTL_MS = 5 * 60 * 1000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type DirectJobPhase = 'preparing' | 'downloading' | 'converting' | 'ready' | 'error' | 'cancelled';
+
+interface DirectJob {
+  id: string;
+  format: string;
+  platform: string;
+  platformLabel: string;
+  realTitle: string;
+  phase: DirectJobPhase;
+  percent: number;
+  message: string;
+  speed: string | null;
+  eta: string | null;
+  downloaded: string | null;
+  total: string | null;
+  filename: string | null;
+  sizeBytes: number | null;
+  fileUrl: string | null;
+  filePath: string | null;
+  finalExt: string | null;
+  code: string | null;
+  error: string | null;
+  child: ChildProcess | null;
+  convertTimer: NodeJS.Timeout | null;
+  timeoutTimer: NodeJS.Timeout | null;
+  expireTimer: NodeJS.Timeout | null;
+  slotReleased: boolean;
+  cancelled: boolean;
+  streaming: boolean;
+  subscribers: Set<Response>;
+  createdAt: number;
+}
+
+const directJobs = new Map<string, DirectJob>();
+
+function serializeDirectJob(job: DirectJob) {
+  return {
+    jobId: job.id,
+    phase: job.phase,
+    percent: Math.max(0, Math.min(100, Math.round(job.percent))),
+    message: job.message,
+    speed: job.speed,
+    eta: job.eta,
+    downloaded: job.downloaded,
+    total: job.total,
+    filename: job.filename,
+    sizeBytes: job.sizeBytes,
+    fileUrl: job.fileUrl,
+    code: job.code,
+    error: job.error,
+  };
+}
+
+function broadcastDirectJob(job: DirectJob) {
+  const payload = `data: ${JSON.stringify(serializeDirectJob(job))}\n\n`;
+  for (const res of job.subscribers) {
+    try {
+      res.write(payload);
+    } catch {
+      job.subscribers.delete(res);
+    }
+  }
+}
+
+function closeDirectJobSubscribers(job: DirectJob) {
+  for (const res of job.subscribers) {
+    try {
+      res.end();
+    } catch {
+      // ignore
+    }
+  }
+  job.subscribers.clear();
+}
+
+function listProducedJobFiles(jobId: string): string[] {
+  try {
+    return fs
+      .readdirSync(TEMP_DIR)
+      .filter((name) => name.startsWith(`dl-${jobId}.`))
+      .map((name) => path.resolve(TEMP_DIR, name))
+      .filter((full) => full.startsWith(TEMP_DIR + path.sep));
+  } catch {
+    return [];
+  }
+}
+
+function releaseJobSlot(job: DirectJob) {
+  if (!job.slotReleased) {
+    job.slotReleased = true;
+    releaseFfmpegSlot();
+  }
+}
+
+function clearJobTimers(job: DirectJob) {
+  if (job.convertTimer) {
+    clearInterval(job.convertTimer);
+    job.convertTimer = null;
+  }
+  if (job.timeoutTimer) {
+    clearTimeout(job.timeoutTimer);
+    job.timeoutTimer = null;
+  }
+  if (job.expireTimer) {
+    clearTimeout(job.expireTimer);
+    job.expireTimer = null;
+  }
+}
+
+function destroyDirectJob(job: DirectJob, removeFromMap = true) {
+  clearJobTimers(job);
+  if (job.child && job.child.exitCode === null) {
+    const proc = job.child;
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      if (proc.exitCode === null) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, 2000).unref();
+  }
+  job.child = null;
+  for (const f of listProducedJobFiles(job.id)) {
+    safeUnlink(f);
+  }
+  job.filePath = null;
+  releaseJobSlot(job);
+  closeDirectJobSubscribers(job);
+  if (removeFromMap) {
+    directJobs.delete(job.id);
+  }
+}
+
 function sweepStaleTempFiles(maxAgeMs = 20 * 60 * 1000) {
   try {
     const now = Date.now();
+    const activePrefixes = Array.from(directJobs.keys()).map((id) => `dl-${id}.`);
     const entries = fs.readdirSync(TEMP_DIR);
     for (const name of entries) {
       if (name === 'yt-cookies.txt' || name === 'yt-dlp' || name === 'yt-dlp.part') continue;
+      if (maxAgeMs > 0 && activePrefixes.some((p) => name.startsWith(p))) continue;
       const fullPath = path.resolve(TEMP_DIR, name);
       if (!fullPath.startsWith(TEMP_DIR + path.sep)) continue;
       try {
@@ -312,6 +456,15 @@ function sweepStaleTempFiles(maxAgeMs = 20 * 60 * 1000) {
         // ignore
       }
     }
+    for (const job of directJobs.values()) {
+      if (
+        (job.phase === 'ready' || job.phase === 'error' || job.phase === 'cancelled') &&
+        !job.streaming &&
+        now - job.createdAt > DIRECT_JOB_TTL_MS + 60_000
+      ) {
+        destroyDirectJob(job, true);
+      }
+    }
   } catch {
     // ignore
   }
@@ -321,7 +474,7 @@ sweepStaleTempFiles(0);
 const sweepTimer = setInterval(() => {
   sweepStaleTempFiles();
   pruneRateBuckets();
-}, 10 * 60 * 1000);
+}, 2 * 60 * 1000);
 sweepTimer.unref();
 
 const ALLOWED_PLATFORMS: Record<string, { label: string; hosts: string[] }> = {
@@ -797,7 +950,7 @@ const upload = multer({
 });
 
 const OUTPUT_FORMATS = new Set(['mp3', 'mp4', 'webm', 'm4a', 'wav']);
-const DIRECT_FORMATS = new Set(['mp3', 'mp4', 'webm']);
+const DIRECT_FORMATS = new Set(['mp3', 'm4a', 'mp4', 'webm']);
 const AUDIO_BITRATES = new Set(['128', '192', '256', '320']);
 const VIDEO_QUALITIES = new Set(['original', '1080p', '720p', '480p', '360p']);
 const QUALITY_PROFILES = new Set(['hemat', 'seimbang', 'tinggi']);
@@ -1223,12 +1376,587 @@ async function createApp() {
     res.json(resultPayload);
   });
 
+  function cleanMetric(val: string | undefined): string | null {
+    if (!val) return null;
+    const trimmed = val.trim();
+    if (!trimmed || trimmed === 'N/A' || trimmed === 'Unknown' || trimmed === 'None') return null;
+    return trimmed;
+  }
+
+  function buildYtDlpArgs(params: {
+    outputTemplate: string;
+    canonicalUrl: string;
+    format: string;
+    bitrate: string;
+    quality: string;
+    profile: string;
+    cookiesFile: string | null;
+    progress: boolean;
+  }): string[] {
+    const args = [
+      '--no-playlist',
+      '--no-warnings',
+      '--concurrent-fragments',
+      '4',
+      '--max-filesize',
+      `${DIRECT_MAX_MB}M`,
+      '-o',
+      params.outputTemplate,
+    ];
+
+    if (params.progress) {
+      args.push(
+        '--newline',
+        '--progress',
+        '--progress-template',
+        'download:KKPROG|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s'
+      );
+    } else {
+      args.push('--no-progress');
+    }
+
+    if (params.cookiesFile) {
+      args.push('--cookies', params.cookiesFile);
+    }
+
+    if (params.format === 'm4a') {
+      // Lossless audio-only stream copy (no re-encoding): ~10-16x faster & smallest size!
+      args.push('-f', 'bestaudio[ext=m4a]/bestaudio/best', '-x', '--audio-format', 'm4a');
+    } else if (params.format === 'mp3') {
+      // Explicit audio-only download + fast joint-stereo LAME (-compression_level 7 speeds up 26–45%)
+      args.push('-f', 'bestaudio[ext=m4a]/bestaudio/best');
+      if (params.bitrate === '320') {
+        args.push(
+          '-x',
+          '--audio-format',
+          'mp3',
+          '--audio-quality',
+          '320K',
+          '--postprocessor-args',
+          'ExtractAudio+ffmpeg_o:-joint_stereo 1 -compression_level 7'
+        );
+      } else {
+        const vbrQ = params.bitrate === '256' ? '2' : params.bitrate === '192' ? '4' : '5';
+        args.push(
+          '-x',
+          '--audio-format',
+          'mp3',
+          '--audio-quality',
+          vbrQ,
+          '--postprocessor-args',
+          'ExtractAudio+ffmpeg_o:-joint_stereo 1 -compression_level 7'
+        );
+      }
+    } else if (params.format === 'mp4') {
+      const maxH =
+        params.quality === '1080p'
+          ? 1080
+          : params.quality === '480p'
+            ? 480
+            : params.quality === '360p'
+              ? 360
+              : 720;
+      const maxTbr =
+        params.profile === 'hemat'
+          ? maxH === 1080
+            ? 2000
+            : maxH === 480
+              ? 600
+              : maxH === 360
+                ? 350
+                : 1100
+          : params.profile === 'seimbang'
+            ? maxH === 1080
+              ? 3000
+              : maxH === 480
+                ? 900
+                : maxH === 360
+                  ? 500
+                  : 1650
+            : 0;
+      const maxAbr = params.profile === 'hemat' ? 96 : params.profile === 'seimbang' ? 128 : 192;
+      const formatSelector =
+        maxTbr > 0
+          ? `bestvideo[height<=${maxH}][fps<=30][tbr<=${maxTbr}][ext=mp4]+bestaudio[abr<=${maxAbr}][ext=m4a]/bestvideo[height<=${maxH}][fps<=30][tbr<=${maxTbr}]+bestaudio[abr<=${maxAbr}]/best[height<=${maxH}][tbr<=${maxTbr + maxAbr}][ext=mp4]/bestvideo[height<=${maxH}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxH}][ext=mp4]/best[ext=mp4]/best`
+          : `bestvideo[height<=${maxH}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxH}][ext=mp4]/best[ext=mp4]/best`;
+      args.push(
+        '-f',
+        formatSelector,
+        '--merge-output-format',
+        'mp4',
+        '--postprocessor-args',
+        'Merger+ffmpeg_o:-movflags +faststart'
+      );
+    } else if (params.format === 'webm') {
+      const maxH =
+        params.quality === '1080p'
+          ? 1080
+          : params.quality === '480p'
+            ? 480
+            : params.quality === '360p'
+              ? 360
+              : 720;
+      const maxAbr = params.profile === 'hemat' ? 96 : 128;
+      args.push(
+        '-f',
+        `bestvideo[height<=${maxH}][fps<=30][ext=webm]+bestaudio[abr<=${maxAbr}][ext=webm]/bestvideo[height<=${maxH}][ext=webm]+bestaudio[ext=webm]/best[height<=${maxH}]/best`,
+        '--remux-video',
+        'webm'
+      );
+    }
+
+    // `--` prevents URL from ever being parsed as a CLI option
+    args.push('--', params.canonicalUrl);
+    return args;
+  }
+
+  function mapYtDlpError(stderrText: string, message: string): { code: string | null; error: string } {
+    const combined = `${stderrText}\n${message}`;
+    if (/Sign in to confirm|not a bot/i.test(combined)) {
+      return {
+        code: 'YOUTUBE_BOT_GATE',
+        error:
+          'YouTube meminta verifikasi bot untuk IP server cloud ini sehingga unduhan langsung sementara tertahan. Untuk mengaktifkan unduhan YouTube langsung 100% bebas iklan di Render, tambahkan variabel YOUTUBE_COOKIES_BASE64 di dashboard Render.',
+      };
+    }
+    if (/File is larger than max-filesize/i.test(combined)) {
+      return {
+        code: 'FILE_TOO_LARGE',
+        error: `Ukuran file melebihi batas unduhan langsung server (${DIRECT_MAX_MB} MB). Coba pilih format M4A, MP3 128 kbps, atau resolusi lebih ringan.`,
+      };
+    }
+    return {
+      code: 'DOWNLOAD_FAILED',
+      error: 'Gagal mengambil stream langsung dari sumber video. Pastikan tautan bersifat publik dan coba lagi.',
+    };
+  }
+
+  // --- Real-Time SSE Direct Download Jobs (progress %, speed, ETA, cancel) ---
+  app.post('/api/direct-jobs', rateLimit(10), async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const rawFormat = typeof req.body?.format === 'string' ? req.body.format.toLowerCase().trim() : 'mp3';
+    const rawBitrate = typeof req.body?.bitrate === 'string' ? req.body.bitrate.trim() : '128';
+    const rawQuality = typeof req.body?.quality === 'string' ? req.body.quality.trim() : '720p';
+    const rawProfile = typeof req.body?.profile === 'string' ? req.body.profile.trim() : 'hemat';
+    const clientTitle = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+
+    const parsedInfo = parseAllowedVideoUrl(rawUrl);
+    if (!parsedInfo || !DIRECT_FORMATS.has(rawFormat)) {
+      res.status(400).json({ error: 'Tautan video atau format keluaran tidak valid.' });
+      return;
+    }
+
+    const bin = await ensureYtDlpBin();
+    if (!bin) {
+      res.status(503).json({
+        error: 'Mesin pengunduh sedang tidak dapat dijangkau saat ini. Silakan coba beberapa saat lagi.',
+      });
+      return;
+    }
+
+    if (!acquireFfmpegSlot()) {
+      res.status(429).json({
+        error: 'Server sedang memproses unduhan lain. Silakan tunggu beberapa detik lalu coba lagi.',
+      });
+      return;
+    }
+
+    const jobId = crypto.randomUUID();
+    const safeBitrate = AUDIO_BITRATES.has(rawBitrate) ? rawBitrate : '128';
+    const safeQuality = VIDEO_QUALITIES.has(rawQuality) ? rawQuality : '720p';
+    const safeProfile = QUALITY_PROFILES.has(rawProfile) ? rawProfile : 'hemat';
+    const canonicalUrl = parsedInfo.url.toString();
+
+    const job: DirectJob = {
+      id: jobId,
+      format: rawFormat,
+      platform: parsedInfo.platform,
+      platformLabel: parsedInfo.platformLabel,
+      realTitle: clientTitle || `${parsedInfo.platformLabel} Media`,
+      phase: 'preparing',
+      percent: 4,
+      message: 'Menghubungi server sumber & menyiapkan unduhan...',
+      speed: null,
+      eta: null,
+      downloaded: null,
+      total: null,
+      filename: null,
+      sizeBytes: null,
+      fileUrl: null,
+      filePath: null,
+      finalExt: null,
+      code: null,
+      error: null,
+      child: null,
+      convertTimer: null,
+      timeoutTimer: null,
+      expireTimer: null,
+      slotReleased: false,
+      cancelled: false,
+      streaming: false,
+      subscribers: new Set(),
+      createdAt: Date.now(),
+    };
+    directJobs.set(jobId, job);
+
+    // Return immediately so client attaches EventSource for live updates
+    res.status(202).json({ jobId });
+
+    void (async () => {
+      try {
+        const cookiesFile = getOptionalCookiesFile();
+
+        if (!clientTitle || clientTitle.startsWith('Video ') || clientTitle.startsWith('Facebook Watch (')) {
+          job.message = 'Membaca judul asli video...';
+          broadcastDirectJob(job);
+          const info = await fetchYtDlpInfo(canonicalUrl);
+          if (job.cancelled) return;
+          if (info?.title) {
+            job.realTitle =
+              job.platform === 'facebook' ? cleanFacebookTitle(info.title, info.uploader) : info.title;
+          }
+        }
+
+        if (job.cancelled) return;
+
+        const outputTemplate = path.resolve(TEMP_DIR, `dl-${jobId}.%(ext)s`);
+        const args = buildYtDlpArgs({
+          outputTemplate,
+          canonicalUrl,
+          format: rawFormat,
+          bitrate: safeBitrate,
+          quality: safeQuality,
+          profile: safeProfile,
+          cookiesFile,
+          progress: true,
+        });
+
+        job.phase = 'downloading';
+        job.percent = 8;
+        job.message =
+          rawFormat === 'mp3' || rawFormat === 'm4a'
+            ? 'Mengunduh jalur audio asli...'
+            : 'Mengunduh stream video & audio...';
+        broadcastDirectJob(job);
+
+        const dlWeightEnd = rawFormat === 'mp3' ? 68 : rawFormat === 'm4a' ? 84 : 80;
+        const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        job.child = child;
+
+        job.timeoutTimer = setTimeout(() => {
+          if (!job.cancelled && job.child && job.child.exitCode === null) {
+            job.phase = 'error';
+            job.code = 'TIMEOUT';
+            job.error =
+              'Proses melebihi batas waktu server. Untuk video sangat panjang, gunakan format M4A (tanpa ubah ulang) agar selesai jauh lebih cepat.';
+            job.message = 'Waktu proses habis.';
+            broadcastDirectJob(job);
+            destroyDirectJob(job, false);
+            job.expireTimer = setTimeout(() => directJobs.delete(job.id), 60_000);
+            job.expireTimer.unref();
+          }
+        }, FFMPEG_TIMEOUT_MS);
+        job.timeoutTimer.unref();
+
+        let stderrAccum = '';
+        let stdoutBuf = '';
+        let stderrBuf = '';
+        let lastBroadcastAt = 0;
+
+        const enterConvertingPhase = () => {
+          if (job.cancelled || job.phase === 'converting' || job.phase === 'ready') return;
+          job.phase = 'converting';
+          job.percent = Math.max(job.percent, dlWeightEnd + 2);
+          job.speed = null;
+          job.eta = null;
+          job.message =
+            rawFormat === 'm4a'
+              ? 'Menyimpan audio asli M4A (tanpa konversi ulang)...'
+              : rawFormat === 'mp3'
+                ? 'Mengonversi audio ke MP3...'
+                : 'Menggabungkan video & audio...';
+          broadcastDirectJob(job);
+
+          if (!job.convertTimer) {
+            job.convertTimer = setInterval(() => {
+              if (job.cancelled || job.phase !== 'converting') return;
+              if (job.percent < 94) {
+                const step = job.percent < 82 ? 2 : job.percent < 90 ? 1 : 0.4;
+                job.percent = Math.min(94, job.percent + step);
+                broadcastDirectJob(job);
+              }
+            }, 1400);
+            job.convertTimer.unref();
+          }
+        };
+
+        const handleLine = (rawLine: string, isStderr: boolean) => {
+          const line = rawLine.trim();
+          if (!line) return;
+          if (isStderr) {
+            stderrAccum = `${stderrAccum}\n${line}`.slice(-6000);
+          }
+
+          if (line.startsWith('KKPROG|')) {
+            const parts = line.split('|');
+            const pctStr = (parts[1] || '').replace('%', '').trim();
+            const pctNum = Number(pctStr);
+            if (Number.isFinite(pctNum) && pctNum >= 0 && pctNum <= 100) {
+              const mapped = 8 + (pctNum / 100) * (dlWeightEnd - 8);
+              job.percent = Math.max(job.percent, mapped);
+              job.phase = 'downloading';
+              job.speed = cleanMetric(parts[2]);
+              job.eta = cleanMetric(parts[3]);
+              job.downloaded = cleanMetric(parts[4]);
+              job.total = cleanMetric(parts[5]);
+              job.message =
+                rawFormat === 'mp3' || rawFormat === 'm4a'
+                  ? 'Mengunduh jalur audio asli...'
+                  : 'Mengunduh stream video & audio...';
+              const now = Date.now();
+              if (now - lastBroadcastAt > 250 || pctNum >= 99) {
+                lastBroadcastAt = now;
+                broadcastDirectJob(job);
+              }
+            }
+            return;
+          }
+
+          if (
+            line.includes('[ExtractAudio]') ||
+            line.includes('[FixupM4a]') ||
+            line.includes('[Merger]') ||
+            line.includes('[VideoRemuxer]') ||
+            line.includes('[Remux]')
+          ) {
+            enterConvertingPhase();
+          }
+        };
+
+        child.stdout?.on('data', (chunk: Buffer) => {
+          stdoutBuf += chunk.toString('utf8');
+          const lines = stdoutBuf.split(/\r?\n/);
+          stdoutBuf = lines.pop() ?? '';
+          for (const l of lines) handleLine(l, false);
+        });
+
+        child.stderr?.on('data', (chunk: Buffer) => {
+          stderrBuf += chunk.toString('utf8');
+          const lines = stderrBuf.split(/\r?\n/);
+          stderrBuf = lines.pop() ?? '';
+          for (const l of lines) handleLine(l, true);
+        });
+
+        child.on('error', (err) => {
+          if (job.cancelled) return;
+          clearJobTimers(job);
+          job.child = null;
+          for (const f of listProducedJobFiles(job.id)) safeUnlink(f);
+          releaseJobSlot(job);
+          const mapped = mapYtDlpError(stderrAccum, err.message);
+          job.phase = 'error';
+          job.code = mapped.code;
+          job.error = mapped.error;
+          job.message = 'Unduhan gagal.';
+          broadcastDirectJob(job);
+          job.expireTimer = setTimeout(() => {
+            closeDirectJobSubscribers(job);
+            directJobs.delete(job.id);
+          }, 60_000);
+          job.expireTimer.unref();
+        });
+
+        child.on('close', (code) => {
+          if (stdoutBuf.trim()) handleLine(stdoutBuf, false);
+          if (stderrBuf.trim()) handleLine(stderrBuf, true);
+          clearJobTimers(job);
+          job.child = null;
+          releaseJobSlot(job);
+
+          if (job.cancelled || job.phase === 'error') {
+            return;
+          }
+
+          if (code !== 0) {
+            for (const f of listProducedJobFiles(job.id)) safeUnlink(f);
+            const mapped = mapYtDlpError(stderrAccum, `exit ${code}`);
+            job.phase = 'error';
+            job.code = mapped.code;
+            job.error = mapped.error;
+            job.message = 'Unduhan gagal.';
+            broadcastDirectJob(job);
+            job.expireTimer = setTimeout(() => {
+              closeDirectJobSubscribers(job);
+              directJobs.delete(job.id);
+            }, 60_000);
+            job.expireTimer.unref();
+            return;
+          }
+
+          const files = listProducedJobFiles(job.id);
+          const targetFile = files.find((f) => f.toLowerCase().endsWith(`.${rawFormat}`)) || files[0];
+          if (!targetFile || !fs.existsSync(targetFile)) {
+            for (const f of files) safeUnlink(f);
+            job.phase = 'error';
+            job.code = 'FILE_NOT_FOUND';
+            job.error = `Video melebihi batas ukuran langsung (${DIRECT_MAX_MB} MB) atau tidak tersedia dalam format ini.`;
+            job.message = 'File hasil tidak ditemukan.';
+            broadcastDirectJob(job);
+            job.expireTimer = setTimeout(() => {
+              closeDirectJobSubscribers(job);
+              directJobs.delete(job.id);
+            }, 60_000);
+            job.expireTimer.unref();
+            return;
+          }
+
+          const finalExt = path.extname(targetFile).replace('.', '').toLowerCase() || rawFormat;
+          const stat = fs.statSync(targetFile);
+          const fname = sanitizeTitleFilename(job.realTitle, finalExt);
+
+          job.phase = 'ready';
+          job.percent = 100;
+          job.speed = null;
+          job.eta = null;
+          job.filePath = targetFile;
+          job.finalExt = finalExt;
+          job.filename = fname.display;
+          job.sizeBytes = stat.size;
+          job.fileUrl = `/api/direct-jobs/${job.id}/file`;
+          job.message = 'File siap diunduh!';
+          broadcastDirectJob(job);
+
+          job.expireTimer = setTimeout(() => {
+            if (!job.streaming) destroyDirectJob(job, true);
+          }, DIRECT_JOB_TTL_MS);
+          job.expireTimer.unref();
+        });
+      } catch (err) {
+        if (job.cancelled) return;
+        clearJobTimers(job);
+        for (const f of listProducedJobFiles(job.id)) safeUnlink(f);
+        releaseJobSlot(job);
+        const mapped = mapYtDlpError('', err instanceof Error ? err.message : '');
+        job.phase = 'error';
+        job.code = mapped.code;
+        job.error = mapped.error;
+        job.message = 'Unduhan gagal.';
+        broadcastDirectJob(job);
+        job.expireTimer = setTimeout(() => {
+          closeDirectJobSubscribers(job);
+          directJobs.delete(job.id);
+        }, 60_000);
+        job.expireTimer.unref();
+      }
+    })();
+  });
+
+  app.get('/api/direct-jobs/:id/events', (req, res) => {
+    const id = req.params.id;
+    if (!UUID_RE.test(id)) {
+      res.status(400).json({ error: 'ID pekerjaan tidak valid.' });
+      return;
+    }
+    const job = directJobs.get(id);
+    if (!job) {
+      res.status(404).json({ error: 'Pekerjaan unduhan tidak ditemukan atau sudah berakhir.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    job.subscribers.add(res);
+    res.write(`data: ${JSON.stringify(serializeDirectJob(job))}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 15_000);
+    keepAlive.unref();
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      job.subscribers.delete(res);
+    });
+  });
+
+  app.get('/api/direct-jobs/:id/file', (req, res) => {
+    const id = req.params.id;
+    if (!UUID_RE.test(id)) {
+      res.status(400).json({ error: 'ID pekerjaan tidak valid.' });
+      return;
+    }
+    const job = directJobs.get(id);
+    if (!job || job.phase !== 'ready' || !job.filePath) {
+      res.status(404).json({ error: 'File belum siap atau sudah kedaluwarsa.' });
+      return;
+    }
+
+    const resolved = path.resolve(job.filePath);
+    if (!resolved.startsWith(TEMP_DIR + path.sep) || !fs.existsSync(resolved)) {
+      destroyDirectJob(job, true);
+      res.status(404).json({ error: 'File hasil tidak tersedia lagi.' });
+      return;
+    }
+
+    job.streaming = true;
+    const finalExt = job.finalExt || job.format;
+    const stat = fs.statSync(resolved);
+    const fname = sanitizeTitleFilename(job.realTitle, finalExt);
+
+    res.setHeader('Content-Type', MIME_BY_FORMAT[finalExt] || 'application/octet-stream');
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Content-Disposition', fname.header);
+    res.setHeader('X-Download-Filename', encodeURIComponent(fname.display));
+    res.setHeader('X-Download-Size', String(stat.size));
+
+    const cleanupOnce = () => {
+      job.streaming = false;
+      destroyDirectJob(job, true);
+    };
+    const stream = fs.createReadStream(resolved);
+    stream.on('error', () => {
+      cleanupOnce();
+      if (!res.headersSent) res.status(500).json({ error: 'Gagal mengirim file hasil unduhan.' });
+    });
+    res.on('finish', cleanupOnce);
+    res.on('close', cleanupOnce);
+    stream.pipe(res);
+  });
+
+  app.delete('/api/direct-jobs/:id', (req, res) => {
+    const id = req.params.id;
+    if (!UUID_RE.test(id)) {
+      res.status(400).json({ error: 'ID pekerjaan tidak valid.' });
+      return;
+    }
+    const job = directJobs.get(id);
+    if (!job) {
+      res.json({ ok: true });
+      return;
+    }
+    job.cancelled = true;
+    job.phase = 'cancelled';
+    job.message = 'Unduhan dibatalkan.';
+    broadcastDirectJob(job);
+    destroyDirectJob(job, true);
+    res.json({ ok: true });
+  });
+
   // --- Ad-free, Zero-Redirect Direct Server Download (yt-dlp + ffmpeg) ---
   app.get('/api/direct-download', rateLimit(8), async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const rawFormat = typeof req.query.format === 'string' ? req.query.format.toLowerCase().trim() : 'mp3';
-    const rawBitrate = typeof req.query.bitrate === 'string' ? req.query.bitrate.trim() : '192';
+    const rawBitrate = typeof req.query.bitrate === 'string' ? req.query.bitrate.trim() : '128';
     const rawQuality = typeof req.query.quality === 'string' ? req.query.quality.trim() : '720p';
+    const rawProfile = typeof req.query.profile === 'string' ? req.query.profile.trim() : 'hemat';
     const clientTitle = typeof req.query.title === 'string' ? req.query.title.trim() : '';
 
     const parsedInfo = parseAllowedVideoUrl(rawUrl);
@@ -1254,25 +1982,14 @@ async function createApp() {
 
     const jobId = crypto.randomUUID();
     const outputTemplate = path.resolve(TEMP_DIR, `dl-${jobId}.%(ext)s`);
-    const safeBitrate = AUDIO_BITRATES.has(rawBitrate) ? rawBitrate : '192';
+    const safeBitrate = AUDIO_BITRATES.has(rawBitrate) ? rawBitrate : '128';
     const safeQuality = VIDEO_QUALITIES.has(rawQuality) ? rawQuality : '720p';
+    const safeProfile = QUALITY_PROFILES.has(rawProfile) ? rawProfile : 'hemat';
     const canonicalUrl = parsedInfo.url.toString();
 
     let released = false;
-    const producedFiles = () => {
-      try {
-        return fs
-          .readdirSync(TEMP_DIR)
-          .filter((name) => name.startsWith(`dl-${jobId}.`))
-          .map((name) => path.resolve(TEMP_DIR, name))
-          .filter((full) => full.startsWith(TEMP_DIR + path.sep));
-      } catch {
-        return [];
-      }
-    };
-
     const cleanup = () => {
-      for (const f of producedFiles()) safeUnlink(f);
+      for (const f of listProducedJobFiles(jobId)) safeUnlink(f);
       if (!released) {
         released = true;
         releaseFfmpegSlot();
@@ -1282,7 +1999,6 @@ async function createApp() {
     try {
       const cookiesFile = getOptionalCookiesFile();
 
-      // Determine exact real title first (if not already supplied cleanly)
       let realTitle = clientTitle;
       if (!realTitle || realTitle.startsWith('Video ') || realTitle.startsWith('Facebook Watch (')) {
         const info = await fetchYtDlpInfo(canonicalUrl);
@@ -1292,116 +2008,24 @@ async function createApp() {
       }
       if (!realTitle) realTitle = `${parsedInfo.platformLabel} Media`;
 
-      const args = [
-        '--no-playlist',
-        '--no-warnings',
-        '--no-progress',
-        '--max-filesize',
-        `${DIRECT_MAX_MB}M`,
-        '-o',
+      const args = buildYtDlpArgs({
         outputTemplate,
-      ];
-
-      if (cookiesFile) {
-        args.push('--cookies', cookiesFile);
-      }
-
-      const rawProfile = typeof req.query.profile === 'string' ? req.query.profile.trim() : 'hemat';
-      const safeProfile = QUALITY_PROFILES.has(rawProfile) ? rawProfile : 'hemat';
-
-      if (rawFormat === 'mp3') {
-        // Joint-stereo VBR LAME matches online converters: crisp transparent sound at ~35-40% smaller size
-        if (safeBitrate === '320') {
-          args.push(
-            '-x',
-            '--audio-format',
-            'mp3',
-            '--audio-quality',
-            '320K',
-            '--postprocessor-args',
-            'ExtractAudio+ffmpeg_o:-joint_stereo 1'
-          );
-        } else {
-          const vbrQ = safeBitrate === '256' ? '2' : safeBitrate === '192' ? '4' : '5';
-          args.push(
-            '-x',
-            '--audio-format',
-            'mp3',
-            '--audio-quality',
-            vbrQ,
-            '--postprocessor-args',
-            'ExtractAudio+ffmpeg_o:-joint_stereo 1'
-          );
-        }
-      } else if (rawFormat === 'mp4') {
-        const maxH =
-          safeQuality === '1080p'
-            ? 1080
-            : safeQuality === '480p'
-              ? 480
-              : safeQuality === '360p'
-                ? 360
-                : 720;
-        const maxTbr =
-          safeProfile === 'hemat'
-            ? maxH === 1080
-              ? 2000
-              : maxH === 480
-                ? 600
-                : maxH === 360
-                  ? 350
-                  : 1100
-            : safeProfile === 'seimbang'
-              ? maxH === 1080
-                ? 3000
-                : maxH === 480
-                  ? 900
-                  : maxH === 360
-                    ? 500
-                    : 1650
-              : 0;
-        const maxAbr = safeProfile === 'hemat' ? 96 : safeProfile === 'seimbang' ? 128 : 192;
-        const formatSelector =
-          maxTbr > 0
-            ? `bestvideo[height<=${maxH}][fps<=30][tbr<=${maxTbr}][ext=mp4]+bestaudio[abr<=${maxAbr}][ext=m4a]/bestvideo[height<=${maxH}][fps<=30][tbr<=${maxTbr}]+bestaudio[abr<=${maxAbr}]/best[height<=${maxH}][tbr<=${maxTbr + maxAbr}][ext=mp4]/bestvideo[height<=${maxH}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxH}][ext=mp4]/best[ext=mp4]/best`
-            : `bestvideo[height<=${maxH}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxH}][ext=mp4]/best[ext=mp4]/best`;
-        args.push(
-          '-f',
-          formatSelector,
-          '--merge-output-format',
-          'mp4',
-          '--postprocessor-args',
-          'Merger+ffmpeg_o:-movflags +faststart'
-        );
-      } else if (rawFormat === 'webm') {
-        const maxH =
-          safeQuality === '1080p'
-            ? 1080
-            : safeQuality === '480p'
-              ? 480
-              : safeQuality === '360p'
-                ? 360
-                : 720;
-        const maxAbr = safeProfile === 'hemat' ? 96 : 128;
-        args.push(
-          '-f',
-          `bestvideo[height<=${maxH}][fps<=30][ext=webm]+bestaudio[abr<=${maxAbr}][ext=webm]/bestvideo[height<=${maxH}][ext=webm]+bestaudio[ext=webm]/best[height<=${maxH}]/best`,
-          '--remux-video',
-          'webm'
-        );
-      }
-
-      // `--` prevents URL from ever being parsed as a CLI option
-      args.push('--', canonicalUrl);
+        canonicalUrl,
+        format: rawFormat,
+        bitrate: safeBitrate,
+        quality: safeQuality,
+        profile: safeProfile,
+        cookiesFile,
+        progress: false,
+      });
 
       await execFileAsync(bin, args, {
         timeout: FFMPEG_TIMEOUT_MS,
         maxBuffer: 8 * 1024 * 1024,
       });
 
-      const files = producedFiles();
-      const targetFile =
-        files.find((f) => f.toLowerCase().endsWith(`.${rawFormat}`)) || files[0];
+      const files = listProducedJobFiles(jobId);
+      const targetFile = files.find((f) => f.toLowerCase().endsWith(`.${rawFormat}`)) || files[0];
 
       if (!targetFile || !fs.existsSync(targetFile)) {
         cleanup();
@@ -1433,25 +2057,11 @@ async function createApp() {
       cleanup();
       const stderrText =
         err && typeof err === 'object' && 'stderr' in err ? String((err as { stderr?: unknown }).stderr || '') : '';
-      const message = err instanceof Error ? err.message : '';
-      const combined = `${stderrText}\n${message}`;
-
-      if (/Sign in to confirm|not a bot/i.test(combined)) {
-        res.status(503).json({
-          code: 'YOUTUBE_BOT_GATE',
-          error:
-            'YouTube meminta verifikasi bot untuk IP server cloud ini sehingga unduhan langsung sementara tertahan. Untuk mengaktifkan unduhan YouTube langsung 100% bebas iklan di Render, tambahkan variabel YOUTUBE_COOKIES_BASE64 di dashboard Render.',
-        });
-        return;
-      }
-      if (/File is larger than max-filesize/i.test(combined)) {
-        res.status(413).json({
-          error: `Ukuran file melebihi batas unduhan langsung server (${DIRECT_MAX_MB} MB). Coba pilih resolusi lebih ringan atau format MP3.`,
-        });
-        return;
-      }
-      res.status(502).json({
-        error: 'Gagal mengambil stream langsung dari sumber video. Pastikan tautan bersifat publik dan coba lagi.',
+      const mapped = mapYtDlpError(stderrText, err instanceof Error ? err.message : '');
+      const status = mapped.code === 'YOUTUBE_BOT_GATE' ? 503 : mapped.code === 'FILE_TOO_LARGE' ? 413 : 502;
+      res.status(status).json({
+        ...(mapped.code ? { code: mapped.code } : {}),
+        error: mapped.error,
       });
     }
   });

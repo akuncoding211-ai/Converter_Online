@@ -68,7 +68,9 @@ export function SizeEstimatorCard({
             {' · '}
             {format === 'mp3'
               ? `${audioBitrate} kbps (VBR jernih)`
-              : `${videoRes} (${profile === 'hemat' ? 'Ringan Jernih' : profile === 'tinggi' ? 'Kualitas Tinggi' : 'Seimbang'})`}
+              : format === 'm4a'
+                ? 'Audio asli tanpa konversi ulang'
+                : `${videoRes} (${profile === 'hemat' ? 'Ringan Jernih' : profile === 'tinggi' ? 'Kualitas Tinggi' : 'Seimbang'})`}
             {' · '}
             <span className="font-mono-tabular font-medium text-[#111827]">
               Durasi {formatDurationLong(safeSec)}
@@ -123,26 +125,26 @@ export function SizeEstimatorCard({
                 ? 'Rekomendasi Video Panjang (5+ Jam):'
                 : 'Rekomendasi Video Durasi Panjang:'}
             </span>{' '}
-            Agar gambar tetap tajam dan ukuran file tetap hemat, pilih{' '}
-            <strong>MP4 720p (Hemat Pintar)</strong> atau <strong>MP3 192 kbps</strong> untuk audio saja.
+            Agar cepat selesai dan ukuran tetap hemat, pilih{' '}
+            <strong>M4A Audio Asli</strong> (tanpa konversi ulang) atau <strong>MP4 720p (Ringan Jernih)</strong>.
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onSelectPreset('m4a')}
+              className="rounded-md bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+            >
+              M4A Cepat
+            </button>
             <button
               type="button"
               onClick={() => {
                 onProfileChange('hemat');
                 onSelectPreset('mp4', '720p');
               }}
-              className="rounded-md bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
-            >
-              MP4 720p Hemat
-            </button>
-            <button
-              type="button"
-              onClick={() => onSelectPreset('mp3', undefined, '192')}
               className="rounded-md border border-[#CBD2DC] bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap"
             >
-              MP3 192k
+              MP4 720p
             </button>
           </div>
         </div>
@@ -167,7 +169,11 @@ export function SizeEstimatorCard({
               {rows.map((row) => {
                 const isSelected =
                   row.format === format &&
-                  (row.format === 'mp3' ? row.audioBitrate === audioBitrate : row.resolution === videoRes);
+                  (row.format === 'mp3'
+                    ? row.audioBitrate === audioBitrate
+                    : row.format === 'm4a'
+                      ? true
+                      : row.resolution === videoRes);
                 return (
                   <tr
                     key={row.key}

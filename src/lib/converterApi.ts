@@ -106,7 +106,7 @@ export function buildDirectDownloadUrl(params: {
 }
 
 function mapLoaderFormat(mode: ApiMode, format: ApiFormat, videoRes?: string): string {
-  if (format === 'mp3') return 'mp3';
+  if (format === 'mp3' || format === 'm4a') return 'mp3';
   if (format === 'webm') return 'webm';
   if (mode === 'button' && videoRes) {
     if (videoRes === '1080p') return '1080';
