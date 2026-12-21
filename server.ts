@@ -132,13 +132,24 @@ async function ensureYtDlpBin(): Promise<string | null> {
 }
 
 function getOptionalCookiesFile(): string | null {
-  const b64 = process.env.YOUTUBE_COOKIES_BASE64;
-  if (!b64 || !b64.trim()) return null;
+  const rawEnv = process.env.YOUTUBE_COOKIES_BASE64;
+  if (!rawEnv || !rawEnv.trim()) return null;
   const target = path.resolve(TEMP_DIR, 'yt-cookies.txt');
   if (!target.startsWith(TEMP_DIR + path.sep)) return null;
   try {
-    const content = Buffer.from(b64.trim(), 'base64').toString('utf8');
-    if (content.length < 20) return null;
+    // Strip accidental surrounding quotes and whitespace/newlines
+    const cleaned = rawEnv.trim().replace(/^["']|["']$/g, '').replace(/\s+/g, '');
+    if (!cleaned) return null;
+    const content = Buffer.from(cleaned, 'base64').toString('utf8');
+    const isNetscapeCookie =
+      content.length >= 20 &&
+      (/#\s*Netscape\s+HTTP\s+Cookie/i.test(content) ||
+        content.includes('.youtube.com\t') ||
+        content.includes('.google.com\t'));
+    if (!isNetscapeCookie) {
+      console.warn('YOUTUBE_COOKIES_BASE64 is present but does not appear to be valid base64-encoded Netscape cookies.txt');
+      return null;
+    }
     fs.writeFileSync(target, content, { mode: 0o600 });
     return target;
   } catch {
@@ -881,8 +892,16 @@ async function fetchYtDlpInfo(videoUrl: string): Promise<{
   const bin = await ensureYtDlpBin();
   if (!bin) return null;
   const cookiesFile = getOptionalCookiesFile();
+  const isYtUrl = (() => {
+    try {
+      const h = new URL(videoUrl).hostname.toLowerCase();
+      return h.includes('youtube.com') || h === 'youtu.be';
+    } catch {
+      return false;
+    }
+  })();
   const args = ['--no-playlist', '--no-warnings', '--skip-download', '-j'];
-  if (cookiesFile) args.push('--cookies', cookiesFile);
+  if (cookiesFile && isYtUrl) args.push('--cookies', cookiesFile);
   args.push('--', videoUrl);
 
   try {
@@ -1389,7 +1408,16 @@ async function createApp() {
   function cleanMetric(val: string | undefined): string | null {
     if (!val) return null;
     const trimmed = val.trim();
-    if (!trimmed || trimmed === 'N/A' || trimmed === 'Unknown' || trimmed === 'None') return null;
+    if (
+      !trimmed ||
+      trimmed === 'NA' ||
+      trimmed === 'N/A' ||
+      trimmed === 'Unknown' ||
+      trimmed === 'Unknown B/s' ||
+      trimmed === 'None'
+    ) {
+      return null;
+    }
     return trimmed;
   }
 
@@ -1504,7 +1532,16 @@ async function createApp() {
       args.push('--no-progress');
     }
 
-    if (params.cookiesFile) {
+    const isYouTubeTarget = (() => {
+      try {
+        const h = new URL(params.canonicalUrl).hostname.toLowerCase();
+        return h.includes('youtube.com') || h === 'youtu.be';
+      } catch {
+        return false;
+      }
+    })();
+
+    if (params.cookiesFile && isYouTubeTarget) {
       args.push('--cookies', params.cookiesFile);
     }
 
@@ -1599,13 +1636,76 @@ async function createApp() {
     return args;
   }
 
+  function sanitizeErrorLine(raw: string): string | null {
+    const errLine = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('ERROR:'))
+      .pop();
+    if (!errLine) return null;
+    const cleaned = errLine
+      .replace(/^ERROR:\s*(\[[^\]]+\]\s*[a-zA-Z0-9_-]{6,15}:\s*)?/i, '')
+      .replace(/https?:\/\/\S+/g, '')
+      .replace(/\/(?:tmp|usr|app|home|var)\/\S+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+    return cleaned || null;
+  }
+
   function mapYtDlpError(stderrText: string, message: string): { code: string | null; error: string } {
     const combined = `${stderrText}\n${message}`;
-    if (/Sign in to confirm|not a bot/i.test(combined)) {
+    if (/Sign in to confirm your age|age.?restricted/i.test(combined)) {
+      return {
+        code: 'AGE_RESTRICTED',
+        error: 'Video ini dibatasi usia oleh platform sumber sehingga memerlukan cookies akun yang sudah login.',
+      };
+    }
+    if (/Sign in to confirm|not a bot|Use --cookies/i.test(combined)) {
       return {
         code: 'YOUTUBE_BOT_GATE',
         error:
-          'YouTube meminta verifikasi bot untuk IP server cloud ini sehingga unduhan langsung sementara tertahan. Untuk mengaktifkan unduhan YouTube langsung 100% bebas iklan di Render, tambahkan variabel YOUTUBE_COOKIES_BASE64 di dashboard Render.',
+          'YouTube meminta verifikasi bot untuk IP server cloud ini sehingga unduhan langsung sementara tertahan. Untuk mengaktifkan unduhan YouTube langsung 100% bebas iklan di Render, tambahkan atau perbarui variabel YOUTUBE_COOKIES_BASE64 di dashboard Render.',
+      };
+    }
+    if (/cookies are no longer valid|cookie.*expired|Netscape HTTP Cookie/i.test(combined)) {
+      return {
+        code: 'COOKIES_INVALID',
+        error:
+          'Cookies YouTube (YOUTUBE_COOKIES_BASE64) di server sudah kedaluwarsa atau formatnya tidak valid. Ekspor ulang cookies.txt dalam format Netscape lalu perbarui di dashboard Render.',
+      };
+    }
+    if (/n challenge|JS challenge|PO Token|sabr/i.test(combined)) {
+      return {
+        code: 'YOUTUBE_CHALLENGE',
+        error:
+          'YouTube meminta verifikasi tambahan (PO Token/cookies) dari IP server cloud ini. Perbarui YOUTUBE_COOKIES_BASE64 di Render atau coba alternatif cadangan.',
+      };
+    }
+    if (/HTTP Error 403|403:\s*Forbidden/i.test(combined)) {
+      return {
+        code: 'SOURCE_FORBIDDEN',
+        error:
+          'Server sumber menolak akses stream (HTTP 403). Untuk YouTube di server cloud, pastikan YOUTUBE_COOKIES_BASE64 masih aktif lalu coba lagi.',
+      };
+    }
+    if (/Requested format is not available|no video formats found/i.test(combined)) {
+      return {
+        code: 'FORMAT_UNAVAILABLE',
+        error:
+          'Format atau kualitas yang dipilih tidak tersedia dari sumber video ini. Coba ganti ke M4A, MP3, atau resolusi video lainnya.',
+      };
+    }
+    if (/Private video|This video is private/i.test(combined)) {
+      return {
+        code: 'PRIVATE_VIDEO',
+        error: 'Video bersifat privat sehingga tidak dapat diunduh.',
+      };
+    }
+    if (/Video unavailable|has been removed|not available in your country/i.test(combined)) {
+      return {
+        code: 'VIDEO_UNAVAILABLE',
+        error: 'Video tidak tersedia, telah dihapus, atau dibatasi wilayah oleh platform sumber.',
       };
     }
     if (/File is larger than max-filesize/i.test(combined)) {
@@ -1614,9 +1714,15 @@ async function createApp() {
         error: `Ukuran file melebihi batas unduhan langsung server (${DIRECT_MAX_MB} MB). Coba pilih format M4A, MP3 128 kbps, atau resolusi lebih ringan.`,
       };
     }
+    const hint = sanitizeErrorLine(stderrText);
+    if (hint) {
+      console.warn('yt-dlp download failed:', hint);
+    }
     return {
       code: 'DOWNLOAD_FAILED',
-      error: 'Gagal mengambil stream langsung dari sumber video. Pastikan tautan bersifat publik dan coba lagi.',
+      error: hint
+        ? `Gagal mengambil stream langsung (${hint}). Pastikan tautan bersifat publik atau coba lagi.`
+        : 'Gagal mengambil stream langsung dari sumber video. Pastikan tautan bersifat publik dan coba lagi.',
     };
   }
 
@@ -1824,7 +1930,7 @@ async function createApp() {
             isStderr &&
             !job.cancelled &&
             job.phase !== 'error' &&
-            /Sign in to confirm|not a bot/i.test(line)
+            /Sign in to confirm|not a bot|Use --cookies/i.test(line)
           ) {
             const mapped = mapYtDlpError(line, '');
             job.phase = 'error';
@@ -1832,6 +1938,7 @@ async function createApp() {
             job.error = mapped.error;
             job.message = 'Verifikasi bot YouTube diperlukan di server cloud.';
             broadcastDirectJob(job);
+            setTimeout(() => closeDirectJobSubscribers(job), 400).unref();
             destroyDirectJob(job, false);
             job.expireTimer = setTimeout(() => directJobs.delete(job.id), 60_000);
             job.expireTimer.unref();
@@ -1875,6 +1982,7 @@ async function createApp() {
           job.error = mapped.error;
           job.message = 'Unduhan gagal.';
           broadcastDirectJob(job);
+          setTimeout(() => closeDirectJobSubscribers(job), 400).unref();
           job.expireTimer = setTimeout(() => {
             closeDirectJobSubscribers(job);
             directJobs.delete(job.id);
@@ -1901,6 +2009,7 @@ async function createApp() {
             job.error = mapped.error;
             job.message = 'Unduhan gagal.';
             broadcastDirectJob(job);
+            setTimeout(() => closeDirectJobSubscribers(job), 400).unref();
             job.expireTimer = setTimeout(() => {
               closeDirectJobSubscribers(job);
               directJobs.delete(job.id);
@@ -1918,6 +2027,7 @@ async function createApp() {
             job.error = `Video melebihi batas ukuran langsung (${DIRECT_MAX_MB} MB) atau tidak tersedia dalam format ini.`;
             job.message = 'File hasil tidak ditemukan.';
             broadcastDirectJob(job);
+            setTimeout(() => closeDirectJobSubscribers(job), 400).unref();
             job.expireTimer = setTimeout(() => {
               closeDirectJobSubscribers(job);
               directJobs.delete(job.id);
@@ -1941,6 +2051,7 @@ async function createApp() {
           job.fileUrl = `/api/direct-jobs/${job.id}/file`;
           job.message = 'File siap diunduh!';
           broadcastDirectJob(job);
+          setTimeout(() => closeDirectJobSubscribers(job), 400).unref();
 
           job.expireTimer = setTimeout(() => {
             if (!job.streaming) destroyDirectJob(job, true);
@@ -1958,6 +2069,7 @@ async function createApp() {
         job.error = mapped.error;
         job.message = 'Unduhan gagal.';
         broadcastDirectJob(job);
+        setTimeout(() => closeDirectJobSubscribers(job), 400).unref();
         job.expireTimer = setTimeout(() => {
           closeDirectJobSubscribers(job);
           directJobs.delete(job.id);
@@ -1985,8 +2097,13 @@ async function createApp() {
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    job.subscribers.add(res);
     res.write(`data: ${JSON.stringify(serializeDirectJob(job))}\n\n`);
+    if (job.phase === 'ready' || job.phase === 'error' || job.phase === 'cancelled') {
+      res.end();
+      return;
+    }
+
+    job.subscribers.add(res);
 
     const keepAlive = setInterval(() => {
       try {
@@ -2625,6 +2742,26 @@ async function createApp() {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false, watch: null },
       appType: 'spa',
+    });
+    // Vite 8 injects /@vite/client in dev middleware mode and still opens an HMR WebSocket
+    // on port 24678 even with hmr:false/ws:false; short-circuit only its transport methods.
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) {
+          next();
+          return;
+        }
+        const patched = result.code
+          .replace('async connect(handlers) {', 'async connect() { return;')
+          .replace('await wsTransport.disconnect();', 'return;')
+          .replace('wsTransport.send(data);', 'return;');
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(patched);
+      } catch {
+        next();
+      }
     });
     app.use(vite.middlewares);
   }

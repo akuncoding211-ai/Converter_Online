@@ -1087,10 +1087,20 @@ export function AllInOneConverterPanel({ onAddHistory }: AllInOneConverterPanelP
                       <p className="font-semibold">
                         {downloadError.code === 'YOUTUBE_BOT_GATE'
                           ? 'YouTube membatasi IP server cloud tanpa cookies'
-                          : 'Unduhan langsung belum berhasil'}
+                          : downloadError.code === 'COOKIES_INVALID'
+                            ? 'Cookies YouTube perlu diperbarui'
+                            : downloadError.code === 'YOUTUBE_CHALLENGE' || downloadError.code === 'SOURCE_FORBIDDEN'
+                              ? 'Akses stream YouTube tertahan di server cloud'
+                              : downloadError.code === 'AGE_RESTRICTED'
+                                ? 'Video dibatasi usia'
+                                : downloadError.code === 'FORMAT_UNAVAILABLE'
+                                  ? 'Format tidak tersedia'
+                                  : 'Unduhan langsung belum berhasil'}
                       </p>
                       <p className="mt-1">{downloadError.message}</p>
-                      {downloadError.code === 'YOUTUBE_BOT_GATE' && (
+                      {['YOUTUBE_BOT_GATE', 'COOKIES_INVALID', 'YOUTUBE_CHALLENGE', 'SOURCE_FORBIDDEN'].includes(
+                        downloadError.code || ''
+                      ) && (
                         <details className="mt-2.5 border-t border-amber-200/80 pt-2">
                           <summary className="flex cursor-pointer list-none items-center gap-1 font-medium text-amber-900 hover:text-amber-950">
                             <span>Alternatif situs eksternal (mengandung iklan pihak ketiga)</span>
