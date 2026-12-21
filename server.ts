@@ -1148,11 +1148,13 @@ async function createApp() {
     try {
       if (platform === 'youtube') {
         videoId = extractYouTubeId(parsed);
+        const ytCanonical = videoId ? `https://www.youtube.com/watch?v=${videoId}` : canonicalUrl;
+        const ytEncoded = encodeURIComponent(ytCanonical);
         if (videoId) {
           embedUrl = `https://www.youtube.com/embed/${videoId}`;
           thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
         }
-        const oembedTarget = `https://www.youtube.com/oembed?url=${encodedUrl}&format=json`;
+        const oembedTarget = `https://www.youtube.com/oembed?url=${ytEncoded}&format=json`;
         const resp = await fetch(oembedTarget, { signal: AbortSignal.timeout(7000) });
         if (resp.ok) {
           const data = (await resp.json()) as Record<string, unknown>;
@@ -1162,14 +1164,22 @@ async function createApp() {
           if (safeThumb) thumbnailUrl = safeThumb;
           metadataSource = 'oembed';
         }
-        // Try yt-dlp for duration if cookies are configured (no extra wasted call on unauthenticated YouTube)
+        // Try yt-dlp first when cookies are configured
         if (getOptionalCookiesFile()) {
-          const ytInfo = await fetchYtDlpInfo(canonicalUrl);
+          const ytInfo = await fetchYtDlpInfo(ytCanonical);
           if (ytInfo?.durationSec) {
             durationSec = ytInfo.durationSec;
             durationSource = 'page';
           }
           if (ytInfo?.title) title = ytInfo.title;
+        }
+        // Cookie-free exact duration lookup matched strictly on videoId
+        if (!durationSec && videoId) {
+          const searchDur = await fetchYouTubeDurationViaSearch(videoId, title, author);
+          if (searchDur) {
+            durationSec = searchDur;
+            durationSource = 'page';
+          }
         }
       } else if (platform === 'tiktok') {
         videoId = extractTikTokId(parsed);
@@ -1383,6 +1393,79 @@ async function createApp() {
     return trimmed;
   }
 
+  function parseClockDurationToSeconds(text: string): number | null {
+    const trimmed = text.trim();
+    if (!/^\d{1,3}(?::\d{1,2}){1,2}$/.test(trimmed)) return null;
+    const parts = trimmed.split(':').map(Number);
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    let total = 0;
+    if (parts.length === 3) total = parts[0] * 3600 + parts[1] * 60 + parts[2];
+    else if (parts.length === 2) total = parts[0] * 60 + parts[1];
+    return total > 0 && total <= 86_400 * 3 ? total : null;
+  }
+
+  function normalizeSingleVideoUrl(parsed: URL, platform: string): string {
+    if (platform === 'youtube') {
+      const vid = extractYouTubeId(parsed);
+      if (vid) return `https://www.youtube.com/watch?v=${vid}`;
+    }
+    return parsed.toString();
+  }
+
+  async function fetchYouTubeDurationViaSearch(
+    videoId: string,
+    title: string,
+    author: string
+  ): Promise<number | null> {
+    const cleanTitle = title && !title.startsWith('Video ') ? title.trim() : '';
+    const cleanAuthor = author && author !== 'YouTube' ? author.trim() : '';
+    const query = `${cleanTitle} ${cleanAuthor}`.trim() || videoId;
+
+    try {
+      const resp = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        },
+        body: JSON.stringify({
+          context: { client: { clientName: 'WEB', clientVersion: '2.20241126.01.00', hl: 'en', gl: 'US' } },
+          query: query.slice(0, 140),
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
+      if (!resp.ok) return null;
+      const json = (await resp.json()) as unknown;
+
+      const findVideoRenderer = (node: unknown, depth = 0): Record<string, unknown> | null => {
+        if (!node || typeof node !== 'object' || depth > 14) return null;
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            const hit = findVideoRenderer(item, depth + 1);
+            if (hit) return hit;
+          }
+          return null;
+        }
+        const rec = node as Record<string, unknown>;
+        const vr = rec.videoRenderer as Record<string, unknown> | undefined;
+        if (vr && vr.videoId === videoId) return vr;
+        for (const val of Object.values(rec)) {
+          const hit = findVideoRenderer(val, depth + 1);
+          if (hit) return hit;
+        }
+        return null;
+      };
+
+      const renderer = findVideoRenderer(json);
+      if (!renderer) return null;
+      const lengthText = renderer.lengthText as Record<string, unknown> | undefined;
+      const simpleText = typeof lengthText?.simpleText === 'string' ? lengthText.simpleText : '';
+      return parseClockDurationToSeconds(simpleText);
+    } catch {
+      return null;
+    }
+  }
+
   function buildYtDlpArgs(params: {
     outputTemplate: string;
     canonicalUrl: string;
@@ -1396,6 +1479,12 @@ async function createApp() {
     const args = [
       '--no-playlist',
       '--no-warnings',
+      '--socket-timeout',
+      '20',
+      '--retries',
+      '2',
+      '--js-runtimes',
+      'node',
       '--concurrent-fragments',
       '4',
       '--max-filesize',
@@ -1565,7 +1654,7 @@ async function createApp() {
     const safeBitrate = AUDIO_BITRATES.has(rawBitrate) ? rawBitrate : '128';
     const safeQuality = VIDEO_QUALITIES.has(rawQuality) ? rawQuality : '720p';
     const safeProfile = QUALITY_PROFILES.has(rawProfile) ? rawProfile : 'hemat';
-    const canonicalUrl = parsedInfo.url.toString();
+    const canonicalUrl = normalizeSingleVideoUrl(parsedInfo.url, parsedInfo.platform);
 
     const job: DirectJob = {
       id: jobId,
@@ -1631,12 +1720,9 @@ async function createApp() {
           progress: true,
         });
 
-        job.phase = 'downloading';
-        job.percent = 8;
-        job.message =
-          rawFormat === 'mp3' || rawFormat === 'm4a'
-            ? 'Mengunduh jalur audio asli...'
-            : 'Mengunduh stream video & audio...';
+        job.phase = 'preparing';
+        job.percent = 5;
+        job.message = 'Membuka halaman video & mengambil stream...';
         broadcastDirectJob(job);
 
         const dlWeightEnd = rawFormat === 'mp3' ? 68 : rawFormat === 'm4a' ? 84 : 80;
@@ -1719,6 +1805,36 @@ async function createApp() {
                 broadcastDirectJob(job);
               }
             }
+            return;
+          }
+
+          if (job.phase === 'preparing' && /Downloading webpage|Extracting URL|Downloading .*player API/i.test(line)) {
+            job.percent = Math.max(job.percent, 6);
+            job.message = /player API/i.test(line)
+              ? 'Mengekstrak stream audio/video dari sumber...'
+              : 'Membuka halaman video dari sumber...';
+            const now = Date.now();
+            if (now - lastBroadcastAt > 300) {
+              lastBroadcastAt = now;
+              broadcastDirectJob(job);
+            }
+          }
+
+          if (
+            isStderr &&
+            !job.cancelled &&
+            job.phase !== 'error' &&
+            /Sign in to confirm|not a bot/i.test(line)
+          ) {
+            const mapped = mapYtDlpError(line, '');
+            job.phase = 'error';
+            job.code = mapped.code;
+            job.error = mapped.error;
+            job.message = 'Verifikasi bot YouTube diperlukan di server cloud.';
+            broadcastDirectJob(job);
+            destroyDirectJob(job, false);
+            job.expireTimer = setTimeout(() => directJobs.delete(job.id), 60_000);
+            job.expireTimer.unref();
             return;
           }
 
@@ -1985,7 +2101,7 @@ async function createApp() {
     const safeBitrate = AUDIO_BITRATES.has(rawBitrate) ? rawBitrate : '128';
     const safeQuality = VIDEO_QUALITIES.has(rawQuality) ? rawQuality : '720p';
     const safeProfile = QUALITY_PROFILES.has(rawProfile) ? rawProfile : 'hemat';
-    const canonicalUrl = parsedInfo.url.toString();
+    const canonicalUrl = normalizeSingleVideoUrl(parsedInfo.url, parsedInfo.platform);
 
     let released = false;
     const cleanup = () => {
@@ -2507,7 +2623,7 @@ async function createApp() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
       appType: 'spa',
     });
     app.use(vite.middlewares);
