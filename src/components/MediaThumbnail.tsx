@@ -6,10 +6,17 @@ interface MediaThumbnailProps {
   src: string | null;
   alt: string;
   isAudio?: boolean;
+  durationLabel?: string | null;
   className?: string;
 }
 
-export function MediaThumbnail({ src, alt, isAudio = false, className = '' }: MediaThumbnailProps) {
+export function MediaThumbnail({
+  src,
+  alt,
+  isAudio = false,
+  durationLabel = null,
+  className = '',
+}: MediaThumbnailProps) {
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
@@ -43,6 +50,12 @@ export function MediaThumbnail({ src, alt, isAudio = false, className = '' }: Me
             </span>
           </div>
         </div>
+      )}
+
+      {durationLabel && (
+        <span className="absolute bottom-2.5 right-2.5 rounded bg-slate-950/85 px-2 py-0.5 font-mono-tabular text-[11px] font-semibold tracking-wide text-white shadow-xs">
+          {durationLabel}
+        </span>
       )}
     </div>
   );

@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: klipkonvert
+    runtime: docker
+    plan: free
+    region: singapore
+    autoDeploy: true
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FREE_TIER_SAFE
+        value: "true"
+      - key: YTDLP_BIN
+        value: /usr/local/bin/yt-dlp
+      - key: MAX_UPLOAD_MB
+        value: "50"
+      - key: FFMPEG_THREADS
+        value: "1"
+      - key: MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: RATE_LIMIT_PER_MIN
+        value: "20"
+      - key: TIKTOK_MAX_DOWNLOAD_MB
+        value: "80"
+      - key: TIKTOK_MAX_AUDIO_REENCODE_MB
+        value: "20"
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=320
+      # Opsional: isi Base64 file cookies.txt YouTube di dashboard Render
+      # jika server shared IP terkena verifikasi bot dari YouTube.
+      - key: YOUTUBE_COOKIES_BASE64
+        sync: false

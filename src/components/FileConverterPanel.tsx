@@ -45,8 +45,26 @@ export function FileConverterPanel({ onAddHistory }: FileConverterPanelProps) {
   const [converting, setConverting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ConversionResult | null>(null);
+  const [maxUploadMb, setMaxUploadMb] = useState(250);
+  const [freeTierSafe, setFreeTierSafe] = useState(false);
 
   const isVideoTarget = format === 'mp4' || format === 'webm';
+
+  useEffect(() => {
+    fetch('/api/health')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { maxUploadMb?: number; freeTierSafe?: boolean } | null) => {
+        if (d && typeof d.maxUploadMb === 'number' && d.maxUploadMb > 0) {
+          setMaxUploadMb(d.maxUploadMb);
+        }
+        if (d && typeof d.freeTierSafe === 'boolean') {
+          setFreeTierSafe(d.freeTierSafe);
+        }
+      })
+      .catch(() => {
+        // Keep defaults
+      });
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -88,8 +106,8 @@ export function FileConverterPanel({ onAddHistory }: FileConverterPanelProps) {
       setSelectedFile(null);
       return;
     }
-    if (file.size > 250 * 1024 * 1024) {
-      setError('Ukuran file melebihi batas 250 MB.');
+    if (file.size > maxUploadMb * 1024 * 1024) {
+      setError(`Ukuran file melebihi batas ${maxUploadMb} MB.`);
       return;
     }
     setSelectedFile(file);
@@ -178,10 +196,11 @@ export function FileConverterPanel({ onAddHistory }: FileConverterPanelProps) {
         <div className="max-w-2xl">
           <p className="text-xs font-semibold text-slate-700">Konversi File Langsung (FFmpeg)</p>
           <h2 className="mt-1.5 text-2xl font-semibold tracking-tight text-[#111827] md:text-3xl text-balance">
-            Ubah file audio atau video hingga 250 MB &amp; durasi 5+ jam
+            Ubah file audio atau video hingga {maxUploadMb} MB
           </h2>
           <p className="mt-2 text-sm leading-relaxed text-slate-600">
-            Unggah rekaman atau video Anda (MP4, MOV, MKV, WEBM, AVI, MP3, WAV, M4A, OGG) untuk membaca durasi serta perkiraan ukuran keluaran sebelum konversi nyata via FFmpeg.
+            Unggah rekaman atau video Anda (MP4, MOV, MKV, WEBM, AVI, MP3, WAV, M4A, OGG) untuk membaca durasi serta perkiraan ukuran keluaran sebelum konversi nyata via FFmpeg
+            {freeTierSafe ? ' (mode hemat RAM aktif: 1 antrean konversi).' : '.'}
           </p>
         </div>
 
@@ -264,7 +283,7 @@ export function FileConverterPanel({ onAddHistory }: FileConverterPanelProps) {
                 <span className="text-sm text-slate-600"> atau seret &amp; lepas ke area ini</span>
               </div>
               <p className="text-xs text-slate-500">
-                Maksimal 250 MB · timeout proses 15 menit untuk file panjang · file sementara dihapus otomatis
+                Maksimal {maxUploadMb} MB · {freeTierSafe ? 'batas proses 8 menit (Render Free)' : 'batas proses 15 menit'} · file sementara dihapus otomatis
               </p>
             </div>
           )}

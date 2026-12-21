@@ -8,15 +8,15 @@ export const STUDIO_BANNER_IMAGE = '/src/assets/images/converter_studio_banner_1
 export const FALLBACK_COVER_IMAGE = '/src/assets/images/media_fallback_cover_1797824203332.jpg';
 
 export const SUPPORTED_PLATFORMS = [
-  { id: 'youtube', name: 'YouTube', note: 'Video, Shorts, Music · API aktif (loader.to)' },
-  { id: 'facebook', name: 'Facebook', note: 'Watch, Reels, Share Link · API aktif (loader.to)' },
+  { id: 'youtube', name: 'YouTube', note: 'Video, Shorts, Music · Unduh langsung (yt-dlp)' },
+  { id: 'facebook', name: 'Facebook', note: 'Watch, Reels, Share Link · Unduh langsung bebas iklan' },
   { id: 'tiktok', name: 'TikTok', note: 'Unduh langsung MP4 tanpa watermark & MP3' },
-  { id: 'soundcloud', name: 'SoundCloud', note: 'Track & Audio Stream · oEmbed + API' },
-  { id: 'instagram', name: 'Instagram', note: 'Reels & Post Video · API aktif (loader.to)' },
-  { id: 'twitter', name: 'Twitter / X', note: 'Video Post · API aktif (loader.to)' },
-  { id: 'vimeo', name: 'Vimeo', note: 'Video HD · oEmbed + API' },
-  { id: 'dailymotion', name: 'Dailymotion', note: 'Video Publik · API aktif (loader.to)' },
-  { id: 'vk', name: 'VK', note: 'Video VK · API aktif (loader.to)' },
+  { id: 'soundcloud', name: 'SoundCloud', note: 'Track & Audio Stream · Unduh langsung & oEmbed' },
+  { id: 'instagram', name: 'Instagram', note: 'Reels & Post Video · Unduh langsung (yt-dlp)' },
+  { id: 'twitter', name: 'Twitter / X', note: 'Video Post · Unduh langsung (yt-dlp)' },
+  { id: 'vimeo', name: 'Vimeo', note: 'Video HD · Unduh langsung & oEmbed' },
+  { id: 'dailymotion', name: 'Dailymotion', note: 'Video Publik · Unduh langsung (yt-dlp)' },
+  { id: 'vk', name: 'VK', note: 'Video VK · Unduh langsung (yt-dlp)' },
   { id: 'aol', name: 'AOL Video', note: 'Klip Video · Referensi repo' },
 ];
 
@@ -46,31 +46,62 @@ export const API_MODES: {
     id: 'single',
     name: 'Tombol Cepat (Single Format)',
     endpointTemplate: `${LOADER_API_BASE}/button/?url={VIDEO_URL}&f={FTYPE}`,
-    summary: 'Membuka satu tombol konversi langsung untuk format yang sedang dipilih (MP3, MP4, atau WEBM).',
-    whenToUse: 'Cocok jika Anda sudah yakin ingin satu format tertentu tanpa menu tambahan.',
+    summary: 'Membuka satu tombol konversi eksternal untuk format MP3, MP4, atau WEBM (situs eksternal mengandung iklan).',
+    whenToUse: 'Hanya untuk alternatif cadangan di situs eksternal.',
   },
   {
     id: 'button',
     name: 'Tombol Kualitas (Multi-Resolusi)',
     endpointTemplate: `${LOADER_API_BASE}/button/?url={VIDEO_URL}&f={QUALITY}`,
-    summary: 'Membuka tombol unduhan yang mengikuti resolusi pilihan (1080p, 720p, 480p, 360p) atau audio MP3.',
-    whenToUse: 'Paling pas untuk memilih kualitas video HD/SD secara spesifik sebelum mengunduh.',
+    summary: 'Membuka tombol unduhan eksternal sesuai resolusi pilihan (1080p, 720p, 480p, 360p) atau audio MP3.',
+    whenToUse: 'Opsi cadangan bila unduhan langsung sedang dibatasi.',
   },
   {
     id: 'widget',
     name: 'Kartu Konverter Lengkap (Card)',
     endpointTemplate: `${LOADER_API_BASE}/card2/?url={VIDEO_URL}`,
-    summary: 'Membuka halaman kartu konverter lengkap dengan pratinjau dan pilihan banyak format sekaligus.',
-    whenToUse: 'Berguna bila ingin berpindah format (MP3, MP4, M4A, WEBM, WAV) di satu tempat.',
+    summary: 'Membuka halaman kartu konverter eksternal lengkap dengan banyak format sekaligus.',
+    whenToUse: 'Berguna bila ingin berpindah format tambahan di situs eksternal.',
   },
   {
     id: 'widgetv2',
     name: 'Widget Penuh (All-in-One)',
     endpointTemplate: `${LOADER_API_BASE}/widget/?url={VIDEO_URL}`,
-    summary: 'Membuka tampilan widget penuh alternatif dengan antarmuka unduhan terintegrasi.',
-    whenToUse: 'Dipakai sebagai opsi cadangan atau saat memasang widget penuh di situs lain.',
+    summary: 'Membuka tampilan widget penuh eksternal alternatif.',
+    whenToUse: 'Dipakai sebagai referensi widget eksternal di situs lain.',
   },
 ];
+
+export function formatPreviewFilename(rawTitle: string, ext: string): string {
+  const safeExt = ext.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'mp4';
+  const cleaned = (rawTitle || '')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/[<>:"/\\|?*#]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120)
+    .replace(/[. ]+$/, '');
+  return `${cleaned || 'klipkonvert-media'}.${safeExt}`;
+}
+
+export function buildDirectDownloadUrl(params: {
+  url: string;
+  format: ApiFormat;
+  bitrate: AudioBitrate;
+  quality: string;
+  title?: string;
+}): string {
+  const qs = new URLSearchParams({
+    url: params.url.trim(),
+    format: params.format,
+    bitrate: params.bitrate,
+    quality: params.quality,
+  });
+  if (params.title && params.title.trim()) {
+    qs.set('title', params.title.trim().slice(0, 140));
+  }
+  return `/api/direct-download?${qs.toString()}`;
+}
 
 function mapLoaderFormat(mode: ApiMode, format: ApiFormat, videoRes?: string): string {
   if (format === 'mp3') return 'mp3';
@@ -106,52 +137,80 @@ export function buildLegacyConvert2Mp3Url(mode: ApiMode, format: ApiFormat, vide
 }
 
 export function buildCodeSnippet(
-  provider: 'loader' | 'legacy',
+  provider: 'direct' | 'loader' | 'legacy',
   lang: 'html' | 'js' | 'node' | 'python' | 'php' | 'curl',
   mode: ApiMode,
   format: ApiFormat,
   videoUrl: string
 ): string {
   const targetUrl =
-    provider === 'loader'
-      ? buildActiveConverterUrl(mode, format, videoUrl, '720p')
-      : buildLegacyConvert2Mp3Url(mode, format, videoUrl);
+    provider === 'direct'
+      ? buildDirectDownloadUrl({
+          url: videoUrl,
+          format,
+          bitrate: '192',
+          quality: '720p',
+        })
+      : provider === 'loader'
+        ? buildActiveConverterUrl(mode, format, videoUrl, '720p')
+        : buildLegacyConvert2Mp3Url(mode, format, videoUrl);
 
   switch (lang) {
     case 'html':
+      if (provider === 'direct') {
+        return `<!-- Unduhan langsung bebas iklan dari server KlipKonvert -->
+<a href="${targetUrl}" download>
+  Unduh ${format.toUpperCase()} Langsung (Tanpa Iklan)
+</a>`;
+      }
       if (provider === 'loader') {
-        return `<!-- API aktif (loader.to) — buka di tab baru karena header SAMEORIGIN -->
+        return `<!-- Cadangan eksternal (loader.to) — mengandung iklan pihak ketiga -->
 <a href="${targetUrl}" target="_blank" rel="noopener noreferrer">
-  Unduh ${format.toUpperCase()} Sekarang
+  Buka Alternatif Eksternal (${format.toUpperCase()})
 </a>`;
       }
       return `<!-- Referensi repo convert2mp3s.com — jangan tambahkan atribut sandbox -->
 <iframe id="converterApi" src="${targetUrl}" width="100%" height="360" allowtransparency="true" scrolling="no" style="border:none"></iframe>`;
     case 'js':
+      if (provider === 'direct') {
+        return `const endpoint = ${JSON.stringify(targetUrl)};
+
+const res = await fetch(endpoint);
+if (!res.ok) throw new Error((await res.json()).error);
+const blob = await res.blob();
+const filename = decodeURIComponent(res.headers.get("X-Download-Filename") || "video.${format}");
+
+const a = document.createElement("a");
+a.href = URL.createObjectURL(blob);
+a.download = filename;
+a.click();`;
+      }
       return `const videoUrl = ${JSON.stringify(videoUrl)};
 const endpoint = ${JSON.stringify(targetUrl)};
 
-// Buka halaman unduhan aktif di tab baru
+// Buka halaman eksternal di tab baru
 window.open(endpoint, "_blank", "noopener,noreferrer");`;
     case 'node':
-      return `const endpoint = ${JSON.stringify(targetUrl)};
+      return `const endpoint = ${JSON.stringify(provider === 'direct' ? `https://domain-anda.onrender.com${targetUrl}` : targetUrl)};
 
 const response = await fetch(endpoint);
 console.log("Status HTTP:", response.status);
-console.log("Tipe konten:", response.headers.get("content-type"));`;
+console.log("Nama file:", response.headers.get("content-disposition"));`;
     case 'python':
       return `import requests
 
-endpoint = ${JSON.stringify(targetUrl)}
-resp = requests.get(endpoint, timeout=15)
+endpoint = ${JSON.stringify(provider === 'direct' ? `https://domain-anda.onrender.com${targetUrl}` : targetUrl)}
+resp = requests.get(endpoint, timeout=120)
 print("Status:", resp.status_code)
-print("Content-Type:", resp.headers.get("content-type"))`;
+print("Content-Disposition:", resp.headers.get("content-disposition"))`;
     case 'php':
       return `<?php
 $endpoint = ${JSON.stringify(targetUrl)};
-echo '<a href="' . htmlspecialchars($endpoint, ENT_QUOTES, 'UTF-8') . '" target="_blank" rel="noopener noreferrer">Unduh ${format.toUpperCase()}</a>';`;
+echo '<a href="' . htmlspecialchars($endpoint, ENT_QUOTES, 'UTF-8') . '"' . ${provider === 'direct' ? `' download'` : `' target="_blank" rel="noopener noreferrer"'`} . '>Unduh ${format.toUpperCase()}</a>';`;
     case 'curl':
-      return `curl -i "${targetUrl}"`;
+      return provider === 'direct'
+        ? `curl -L -OJ "https://domain-anda.onrender.com${targetUrl}"`
+        : `curl -i "${targetUrl}"`;
   }
 }
 

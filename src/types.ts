@@ -1,4 +1,4 @@
-export type ActiveTab = 'youtube' | 'facebook' | 'tiktok' | 'file' | 'api';
+export type ActiveTab = 'all' | 'file';
 
 export type ApiFormat = 'mp3' | 'mp4' | 'webm';
 export type FileOutputFormat = 'mp3' | 'mp4' | 'webm' | 'm4a' | 'wav';

@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -15,13 +15,252 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const FREE_TIER_SAFE = process.env.FREE_TIER_SAFE === 'true';
+
+const MAX_UPLOAD_MB = Math.max(
+  10,
+  Math.min(250, Number(process.env.MAX_UPLOAD_MB) || (FREE_TIER_SAFE ? 50 : 250))
+);
+const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
+const DIRECT_MAX_MB = Math.max(
+  20,
+  Math.min(500, Number(process.env.DIRECT_MAX_MB) || (FREE_TIER_SAFE ? 60 : 250))
+);
+const FFMPEG_THREADS = Math.max(1, Math.min(4, Number(process.env.FFMPEG_THREADS) || (FREE_TIER_SAFE ? 1 : 2)));
+const FFMPEG_TIMEOUT_MS = FREE_TIER_SAFE ? 8 * 60 * 1000 : 15 * 60 * 1000;
+const MAX_CONCURRENT_JOBS = Math.max(
+  1,
+  Math.min(4, Number(process.env.MAX_CONCURRENT_JOBS) || (FREE_TIER_SAFE ? 1 : 2))
+);
+const RATE_LIMIT_PER_MIN = Math.max(
+  5,
+  Math.min(120, Number(process.env.RATE_LIMIT_PER_MIN) || (FREE_TIER_SAFE ? 20 : 60))
+);
+const TIKTOK_MAX_DOWNLOAD_MB = Math.max(
+  15,
+  Math.min(200, Number(process.env.TIKTOK_MAX_DOWNLOAD_MB) || (FREE_TIER_SAFE ? 80 : 150))
+);
+const TIKTOK_MAX_AUDIO_REENCODE_MB = Math.max(
+  5,
+  Math.min(60, Number(process.env.TIKTOK_MAX_AUDIO_REENCODE_MB) || (FREE_TIER_SAFE ? 20 : 60))
+);
+
 const TEMP_DIR = path.resolve(os.tmpdir(), 'klipkonvert-media');
 fs.mkdirSync(TEMP_DIR, { recursive: true });
 
 const LOADER_BASE = 'https://loader.to/api';
 const LEGACY_CONVERT2MP3_BASE = 'https://convert2mp3s.com/api';
-const MAX_UPLOAD_BYTES = 250 * 1024 * 1024; // 250 MB to support long 5h+ compressed media
-const FFMPEG_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes for long video/audio conversions
+
+function resolveYtDlpBin(): string | null {
+  const candidates = [
+    process.env.YTDLP_BIN,
+    '/usr/local/bin/yt-dlp',
+    '/usr/bin/yt-dlp',
+    '/tmp/yt-dlp',
+  ].filter((p): p is string => Boolean(p && p.trim()));
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+function getOptionalCookiesFile(): string | null {
+  const b64 = process.env.YOUTUBE_COOKIES_BASE64;
+  if (!b64 || !b64.trim()) return null;
+  const target = path.resolve(TEMP_DIR, 'yt-cookies.txt');
+  if (!target.startsWith(TEMP_DIR + path.sep)) return null;
+  try {
+    const content = Buffer.from(b64.trim(), 'base64').toString('utf8');
+    if (content.length < 20) return null;
+    fs.writeFileSync(target, content, { mode: 0o600 });
+    return target;
+  } catch {
+    return null;
+  }
+}
+
+// --- Lightweight In-Memory Rate Limiter & Quota Protection ---
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function pruneRateBuckets() {
+  const now = Date.now();
+  for (const [key, bucket] of rateBuckets) {
+    if (bucket.resetAt <= now) rateBuckets.delete(key);
+  }
+  if (rateBuckets.size > 2000) rateBuckets.clear();
+}
+
+function rateLimit(maxPerMin: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${req.path}:${ip}`;
+    const now = Date.now();
+    const existing = rateBuckets.get(key);
+
+    if (!existing || existing.resetAt <= now) {
+      if (rateBuckets.size > 1500) pruneRateBuckets();
+      rateBuckets.set(key, { count: 1, resetAt: now + 60_000 });
+      next();
+      return;
+    }
+
+    if (existing.count >= maxPerMin) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: `Terlalu banyak permintaan dalam waktu singkat. Coba lagi dalam ${retryAfterSec} detik agar kuota server tetap aman.`,
+      });
+      return;
+    }
+
+    existing.count += 1;
+    next();
+  };
+}
+
+// --- In-Memory TTL Cache ---
+const inspectCache = new Map<string, { value: Record<string, unknown>; expiresAt: number }>();
+const INSPECT_CACHE_TTL_MS = 10 * 60 * 1000;
+const INSPECT_CACHE_MAX = 200;
+
+let statusCache: { value: Record<string, unknown>; expiresAt: number } | null = null;
+const STATUS_CACHE_TTL_MS = 2 * 60 * 1000;
+
+function getCachedInspect(url: string): Record<string, unknown> | null {
+  const hit = inspectCache.get(url);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    inspectCache.delete(url);
+    return null;
+  }
+  return hit.value;
+}
+
+function setCachedInspect(url: string, value: Record<string, unknown>) {
+  if (inspectCache.size >= INSPECT_CACHE_MAX) {
+    const oldestKey = inspectCache.keys().next().value;
+    if (oldestKey) inspectCache.delete(oldestKey);
+  }
+  inspectCache.set(url, { value, expiresAt: Date.now() + INSPECT_CACHE_TTL_MS });
+}
+
+// Server-side thumbnail URL cache keyed by canonical video URL (avoids arbitrary URL proxying)
+const thumbnailCache = new Map<string, { imgUrl: string; expiresAt: number }>();
+const THUMB_CACHE_TTL_MS = 30 * 60 * 1000;
+const THUMB_CACHE_MAX = 300;
+
+function setCachedThumbnail(canonicalVideoUrl: string, imgUrl: string) {
+  if (thumbnailCache.size >= THUMB_CACHE_MAX) {
+    const oldestKey = thumbnailCache.keys().next().value;
+    if (oldestKey) thumbnailCache.delete(oldestKey);
+  }
+  thumbnailCache.set(canonicalVideoUrl, { imgUrl, expiresAt: Date.now() + THUMB_CACHE_TTL_MS });
+}
+
+function getCachedThumbnail(canonicalVideoUrl: string): string | null {
+  const hit = thumbnailCache.get(canonicalVideoUrl);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    thumbnailCache.delete(canonicalVideoUrl);
+    return null;
+  }
+  return hit.imgUrl;
+}
+
+const ALLOWED_THUMB_SUFFIXES = [
+  '.ytimg.com',
+  '.ggpht.com',
+  '.fbcdn.net',
+  '.facebook.com',
+  '.cdninstagram.com',
+  '.instagram.com',
+  '.tiktokcdn.com',
+  '.tiktokcdn-us.com',
+  '.tiktokcdn-eu.com',
+  '.tikwm.com',
+  '.byteoversea.com',
+  '.ibytedtos.com',
+  '.twimg.com',
+  '.vimeocdn.com',
+  '.sndcdn.com',
+  '.dmcdn.net',
+  '.dailymotion.com',
+  '.userapi.com',
+  '.vkuserphoto.ru',
+  '.vk-cdn.net',
+  '.akamaized.net',
+];
+
+function isAllowedThumbnailUrl(candidate: string | null | undefined): string | null {
+  const safe = isSafeHttpsUrl(candidate);
+  if (!safe) return null;
+  try {
+    const host = new URL(safe).hostname.toLowerCase();
+    const ok = ALLOWED_THUMB_SUFFIXES.some((suffix) => host === suffix.slice(1) || host.endsWith(suffix));
+    return ok ? safe : null;
+  } catch {
+    return null;
+  }
+}
+
+function cleanFacebookTitle(rawTitle: string, uploader?: string): string {
+  let cleaned = rawTitle.trim();
+  // Strip noisy view/reaction counts prefix added by Facebook HTML/yt-dlp (e.g. "27K views · 426 reactions | Title | Author")
+  cleaned = cleaned.replace(/^\s*[\d.,]+\s*[KMB]?\s+(?:views|tayangan|reactions?|tanggapan|likes?|suka)(?:\s*·\s*[\d.,]+\s*[KMB]?\s+(?:views|tayangan|reactions?|tanggapan|likes?|suka|comments?|komentar|shares?))*\s*\|\s*/i, '');
+  if (uploader && uploader.trim()) {
+    const escaped = uploader.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cleaned = cleaned.replace(new RegExp(`\\s*\\|\\s*${escaped}\\s*$`, 'i'), '');
+  }
+  return cleaned.trim() || rawTitle.trim();
+}
+
+// --- Concurrency Guard for Low-RAM Render Free Tier ---
+let activeFfmpegJobs = 0;
+
+function acquireFfmpegSlot(): boolean {
+  if (activeFfmpegJobs >= MAX_CONCURRENT_JOBS) return false;
+  activeFfmpegJobs += 1;
+  return true;
+}
+
+function releaseFfmpegSlot() {
+  activeFfmpegJobs = Math.max(0, activeFfmpegJobs - 1);
+}
+
+// --- Periodic Temp Directory Sweeper ---
+function sweepStaleTempFiles(maxAgeMs = 20 * 60 * 1000) {
+  try {
+    const now = Date.now();
+    const entries = fs.readdirSync(TEMP_DIR);
+    for (const name of entries) {
+      if (name === 'yt-cookies.txt') continue;
+      const fullPath = path.resolve(TEMP_DIR, name);
+      if (!fullPath.startsWith(TEMP_DIR + path.sep)) continue;
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.isFile() && now - stat.mtimeMs > maxAgeMs) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+sweepStaleTempFiles(0);
+const sweepTimer = setInterval(() => {
+  sweepStaleTempFiles();
+  pruneRateBuckets();
+}, 10 * 60 * 1000);
+sweepTimer.unref();
 
 const ALLOWED_PLATFORMS: Record<string, { label: string; hosts: string[] }> = {
   youtube: {
@@ -217,13 +456,32 @@ function decodeHtmlEntities(input: string): string {
     });
 }
 
-function sanitizeDownloadName(name: string, ext: string): string {
-  const cleaned = name
-    .replace(/[^a-zA-Z0-9._-\s]/g, '')
+// Preserves clean readable video titles (including Indonesian characters & spaces)
+function sanitizeTitleFilename(rawTitle: string, ext: string): { display: string; ascii: string; header: string } {
+  const safeExt = ext.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'mp4';
+  const cleaned = rawTitle
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/[<>:"/\\|?*#]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim()
-    .replace(/\s+/g, '-')
-    .slice(0, 80);
-  return `${cleaned || 'klipkonvert-media'}.${ext}`;
+    .slice(0, 120)
+    .replace(/[. ]+$/, '');
+
+  const base = cleaned || 'klipkonvert-media';
+  const display = `${base}.${safeExt}`;
+
+  const asciiBase = base
+    .normalize('NFKD')
+    .replace(/[^\x20-\x7E]/g, '')
+    .replace(/["'\\;]/g, '')
+    .trim()
+    .slice(0, 100) || 'klipkonvert-media';
+  const ascii = `${asciiBase}.${safeExt}`;
+
+  const utf8Encoded = encodeURIComponent(display).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const header = `attachment; filename="${ascii}"; filename*=UTF-8''${utf8Encoded}`;
+
+  return { display, ascii, header };
 }
 
 function extractMetaTag(html: string, propertyName: string): string | null {
@@ -359,6 +617,52 @@ async function fetchRemoteTotalBytes(safeUrl: string): Promise<number | null> {
   }
 }
 
+async function fetchYtDlpInfo(videoUrl: string): Promise<{
+  title?: string;
+  uploader?: string;
+  durationSec?: number;
+  thumbnail?: string;
+} | null> {
+  const bin = resolveYtDlpBin();
+  if (!bin) return null;
+  const cookiesFile = getOptionalCookiesFile();
+  const args = ['--no-playlist', '--no-warnings', '--skip-download', '-j'];
+  if (cookiesFile) args.push('--cookies', cookiesFile);
+  args.push('--', videoUrl);
+
+  try {
+    const { stdout } = await execFileAsync(bin, args, {
+      timeout: 18_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const data = JSON.parse(stdout) as Record<string, unknown>;
+    let bestThumb: string | undefined = isSafeHttpsUrl(typeof data.thumbnail === 'string' ? data.thumbnail : null) ?? undefined;
+    if (!bestThumb && Array.isArray(data.thumbnails)) {
+      for (let i = data.thumbnails.length - 1; i >= 0; i -= 1) {
+        const entry = data.thumbnails[i] as Record<string, unknown> | null;
+        const candidate = entry && typeof entry.url === 'string' ? isSafeHttpsUrl(entry.url) : null;
+        if (candidate) {
+          bestThumb = candidate;
+          break;
+        }
+      }
+    }
+    return {
+      title: typeof data.title === 'string' && data.title.trim() ? data.title.trim() : undefined,
+      uploader:
+        typeof data.uploader === 'string' && data.uploader.trim()
+          ? data.uploader.trim()
+          : typeof data.channel === 'string' && data.channel.trim()
+            ? data.channel.trim()
+            : undefined,
+      durationSec: safePositiveNumber(data.duration) ?? undefined,
+      thumbnail: bestThumb,
+    };
+  } catch {
+    return null;
+  }
+}
+
 const ALLOWED_UPLOAD_EXTS = new Set([
   '.mp4', '.mov', '.mkv', '.webm', '.avi', '.flv', '.m4v', '.3gp',
   '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.flac', '.opus', '.wma',
@@ -391,6 +695,7 @@ const upload = multer({
 });
 
 const OUTPUT_FORMATS = new Set(['mp3', 'mp4', 'webm', 'm4a', 'wav']);
+const DIRECT_FORMATS = new Set(['mp3', 'mp4', 'webm']);
 const AUDIO_BITRATES = new Set(['128', '192', '256', '320']);
 const VIDEO_QUALITIES = new Set(['original', '1080p', '720p', '480p', '360p']);
 const QUALITY_PROFILES = new Set(['hemat', 'seimbang', 'tinggi']);
@@ -405,14 +710,21 @@ const MIME_BY_FORMAT: Record<string, string> = {
 };
 
 const PROFILE_CONFIG: Record<string, { crf: string; preset: string; vp9Crf: string }> = {
-  hemat: { crf: '27', preset: 'fast', vp9Crf: '36' },
+  hemat: { crf: '27', preset: 'veryfast', vp9Crf: '36' },
   seimbang: { crf: '23', preset: 'veryfast', vp9Crf: '32' },
-  tinggi: { crf: '20', preset: 'medium', vp9Crf: '27' },
+  tinggi: { crf: '20', preset: FREE_TIER_SAFE ? 'fast' : 'medium', vp9Crf: '27' },
 };
+
+function resolveDistDir(): string {
+  const sameLevel = path.resolve(__dirname, 'dist');
+  if (fs.existsSync(sameLevel)) return sameLevel;
+  return path.resolve(__dirname, '../dist');
+}
 
 async function createApp() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/health', async (_req, res) => {
@@ -423,10 +735,24 @@ async function createApp() {
     } catch {
       ffmpegAvailable = false;
     }
-    res.json({ ok: true, ffmpegAvailable, maxUploadMb: Math.round(MAX_UPLOAD_BYTES / (1024 * 1024)) });
+    res.json({
+      ok: true,
+      ffmpegAvailable,
+      ytDlpAvailable: Boolean(resolveYtDlpBin()),
+      maxUploadMb: MAX_UPLOAD_MB,
+      directMaxMb: DIRECT_MAX_MB,
+      freeTierSafe: FREE_TIER_SAFE,
+      activeJobs: activeFfmpegJobs,
+      maxConcurrentJobs: MAX_CONCURRENT_JOBS,
+    });
   });
 
-  app.get('/api/api-status', async (_req, res) => {
+  app.get('/api/api-status', rateLimit(15), async (_req, res) => {
+    if (statusCache && statusCache.expiresAt > Date.now()) {
+      res.json(statusCache.value);
+      return;
+    }
+
     const checkHttp = async (id: string, name: string, purpose: string, url: string) => {
       try {
         const resp = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
@@ -444,13 +770,47 @@ async function createApp() {
       }
     };
 
+    const checkYtDlp = async () => {
+      const bin = resolveYtDlpBin();
+      if (!bin) {
+        return {
+          id: 'ytdlp',
+          name: 'Mesin Unduh Langsung (yt-dlp)',
+          purpose: 'Unduh bebas iklan + nama sesuai judul',
+          reachable: false,
+          statusCode: 0,
+          note: 'Belum terinstal',
+        };
+      }
+      try {
+        await execFileAsync(bin, ['--version'], { timeout: 3000 });
+        return {
+          id: 'ytdlp',
+          name: 'Mesin Unduh Langsung (yt-dlp)',
+          purpose: 'Unduh bebas iklan + nama sesuai judul',
+          reachable: true,
+          statusCode: 200,
+          note: 'Aktif di server',
+        };
+      } catch {
+        return {
+          id: 'ytdlp',
+          name: 'Mesin Unduh Langsung (yt-dlp)',
+          purpose: 'Unduh bebas iklan + nama sesuai judul',
+          reachable: false,
+          statusCode: 0,
+          note: 'Gagal dijalankan',
+        };
+      }
+    };
+
     const checkFfmpeg = async () => {
       try {
         await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 });
         return {
           id: 'ffmpeg',
           name: 'FFmpeg Lokal',
-          purpose: 'Konversi file hingga 250 MB (durasi 5+ jam)',
+          purpose: `Konversi file hingga ${MAX_UPLOAD_MB} MB (${FREE_TIER_SAFE ? 'mode hemat RAM' : 'durasi 5+ jam'})`,
           reachable: true,
           statusCode: 200,
           note: 'Aktif di server',
@@ -459,7 +819,7 @@ async function createApp() {
         return {
           id: 'ffmpeg',
           name: 'FFmpeg Lokal',
-          purpose: 'Konversi file hingga 250 MB (durasi 5+ jam)',
+          purpose: `Konversi file hingga ${MAX_UPLOAD_MB} MB`,
           reachable: false,
           statusCode: 0,
           note: 'Tidak tersedia',
@@ -468,37 +828,35 @@ async function createApp() {
     };
 
     const providers = await Promise.all([
-      checkHttp(
-        'loader',
-        'loader.to API',
-        'Endpoint unduhan YouTube & Facebook',
-        'https://loader.to/api/button/?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DpRpeEdMmmQ0&f=mp3'
-      ),
-      checkHttp('tikwm', 'TikWM API', 'Unduh langsung TikTok MP4 & MP3', 'https://www.tikwm.com/api/'),
+      checkYtDlp(),
+      checkFfmpeg(),
+      checkHttp('tikwm', 'TikWM API', 'Unduh langsung TikTok MP4 & MP3 bebas iklan', 'https://www.tikwm.com/api/'),
       checkHttp(
         'yt-oembed',
         'YouTube oEmbed',
-        'Metadata & pratinjau judul/thumbnail YouTube',
+        'Judul & thumbnail YouTube akurat',
         'https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DpRpeEdMmmQ0&format=json'
       ),
-      checkFfmpeg(),
     ]);
 
     const allHealthy = providers.every((p) => p.reachable);
     const anyHealthy = providers.some((p) => p.reachable);
 
-    res.json({
+    const payload = {
       allHealthy,
       reachable: anyHealthy,
       checkedAt: new Date().toISOString(),
       message: allHealthy
-        ? 'Seluruh API aktif (loader.to, TikWM, YouTube oEmbed, dan FFmpeg lokal) berjalan normal.'
+        ? 'Seluruh mesin unduh langsung bebas iklan (yt-dlp, FFmpeg, TikWM, dan YouTube oEmbed) aktif.'
         : 'Sebagian layanan sedang tidak merespons. Periksa rincian status di bawah.',
       providers,
-    });
+    };
+
+    statusCache = { value: payload, expiresAt: Date.now() + STATUS_CACHE_TTL_MS };
+    res.json(payload);
   });
 
-  app.post('/api/inspect', async (req, res) => {
+  app.post('/api/inspect', rateLimit(RATE_LIMIT_PER_MIN), async (req, res) => {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     const parsedInfo = parseAllowedVideoUrl(rawUrl);
 
@@ -512,6 +870,13 @@ async function createApp() {
 
     const { url: parsed, platform, platformLabel } = parsedInfo;
     const canonicalUrl = parsed.toString();
+
+    const cached = getCachedInspect(canonicalUrl);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+
     const encodedUrl = encodeURIComponent(canonicalUrl);
 
     let title = `Video ${platformLabel}`;
@@ -542,27 +907,14 @@ async function createApp() {
           if (safeThumb) thumbnailUrl = safeThumb;
           metadataSource = 'oembed';
         }
-        // Best-effort duration check from public watch page metadata (supports 5h+ videos)
-        if (videoId) {
-          try {
-            const pageResp = await fetch(`https://www.youtube.com/watch?v=${videoId}&hl=en`, {
-              headers: { 'User-Agent': 'KlipKonvert/1.0' },
-              signal: AbortSignal.timeout(5000),
-            });
-            if (pageResp.ok) {
-              const html = (await pageResp.text()).slice(0, 600_000);
-              const iso = extractMetaTag(html, 'duration');
-              if (iso) {
-                const sec = parseIsoDurationToSeconds(iso);
-                if (sec) {
-                  durationSec = sec;
-                  durationSource = 'page';
-                }
-              }
-            }
-          } catch {
-            // Optional best-effort duration lookup
+        // Try yt-dlp for duration if cookies are configured (no extra wasted call on unauthenticated YouTube)
+        if (getOptionalCookiesFile()) {
+          const ytInfo = await fetchYtDlpInfo(canonicalUrl);
+          if (ytInfo?.durationSec) {
+            durationSec = ytInfo.durationSec;
+            durationSource = 'page';
           }
+          if (ytInfo?.title) title = ytInfo.title;
         }
       } else if (platform === 'tiktok') {
         videoId = extractTikTokId(parsed);
@@ -638,37 +990,59 @@ async function createApp() {
         title = videoId ? `Facebook ${fbMeta.kind} (${videoId})` : 'Video Facebook';
         embedUrl = `https://www.facebook.com/plugins/video.php?href=${encodedUrl}&show_text=false&width=560`;
 
-        try {
-          const resp = await fetch(canonicalUrl, {
-            method: 'GET',
-            redirect: 'manual',
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (compatible; KlipKonvert/1.0)',
-              Accept: 'text/html',
-            },
-            signal: AbortSignal.timeout(6000),
-          });
-          if (resp.ok && (resp.headers.get('content-type') || '').includes('text/html')) {
-            const text = (await resp.text()).slice(0, 250_000);
-            const ogTitle = extractMetaTag(text, 'og:title');
-            const ogImage = extractMetaTag(text, 'og:image');
-            const ogDur = extractMetaTag(text, 'video:duration') || extractMetaTag(text, 'duration');
-            if (ogTitle && !/^facebook$/i.test(ogTitle) && !/log in/i.test(ogTitle)) {
-              title = ogTitle;
-              metadataSource = 'opengraph';
-            }
-            if (ogDur) {
-              const numDur = safePositiveNumber(ogDur) ?? parseIsoDurationToSeconds(ogDur);
-              if (numDur) {
-                durationSec = numDur;
-                durationSource = 'page';
+        // Primary: yt-dlp gets exact Facebook title, uploader, duration & thumbnail ad-free!
+        const fbInfo = await fetchYtDlpInfo(canonicalUrl);
+        if (fbInfo) {
+          if (fbInfo.uploader) author = fbInfo.uploader;
+          if (fbInfo.title) title = cleanFacebookTitle(fbInfo.title, fbInfo.uploader);
+          const safeFbThumb = isAllowedThumbnailUrl(fbInfo.thumbnail);
+          if (safeFbThumb) {
+            setCachedThumbnail(canonicalUrl, safeFbThumb);
+            thumbnailUrl = `/api/media-thumbnail?url=${encodedUrl}`;
+          }
+          if (fbInfo.durationSec) {
+            durationSec = fbInfo.durationSec;
+            durationSource = 'page';
+          }
+          metadataSource = 'opengraph';
+        }
+        // Fallback OpenGraph if yt-dlp lacked thumbnail or failed
+        if (!thumbnailUrl || metadataSource === 'parsed') {
+          try {
+            const resp = await fetch(canonicalUrl, {
+              method: 'GET',
+              redirect: 'follow',
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (compatible; KlipKonvert/1.0)',
+                Accept: 'text/html',
+              },
+              signal: AbortSignal.timeout(6000),
+            });
+            if (resp.ok && (resp.headers.get('content-type') || '').includes('text/html')) {
+              const text = (await resp.text()).slice(0, 200_000);
+              const ogTitle = extractMetaTag(text, 'og:title');
+              const ogImage = extractMetaTag(text, 'og:image');
+              const ogDur = extractMetaTag(text, 'video:duration') || extractMetaTag(text, 'duration');
+              if (metadataSource === 'parsed' && ogTitle && !/^facebook$/i.test(ogTitle) && !/log in/i.test(ogTitle)) {
+                title = cleanFacebookTitle(ogTitle);
+                metadataSource = 'opengraph';
+              }
+              if (!durationSec && ogDur) {
+                const numDur = safePositiveNumber(ogDur) ?? parseIsoDurationToSeconds(ogDur);
+                if (numDur) {
+                  durationSec = numDur;
+                  durationSource = 'page';
+                }
+              }
+              const safeOgImage = isAllowedThumbnailUrl(ogImage);
+              if (!thumbnailUrl && safeOgImage) {
+                setCachedThumbnail(canonicalUrl, safeOgImage);
+                thumbnailUrl = `/api/media-thumbnail?url=${encodedUrl}`;
               }
             }
-            const safeOgImage = isSafeHttpsUrl(ogImage);
-            if (safeOgImage) thumbnailUrl = safeOgImage;
+          } catch {
+            // fallback kept
           }
-        } catch {
-          // Facebook may restrict automated OpenGraph fetches.
         }
       } else if (platform === 'vimeo') {
         const resp = await fetch(`https://vimeo.com/api/oembed.json?url=${encodedUrl}`, {
@@ -678,8 +1052,11 @@ async function createApp() {
           const data = (await resp.json()) as Record<string, unknown>;
           if (typeof data.title === 'string' && data.title.trim()) title = data.title.trim();
           if (typeof data.author_name === 'string' && data.author_name.trim()) author = data.author_name.trim();
-          const safeThumb = isSafeHttpsUrl(typeof data.thumbnail_url === 'string' ? data.thumbnail_url : null);
-          if (safeThumb) thumbnailUrl = safeThumb;
+          const safeThumb = isAllowedThumbnailUrl(typeof data.thumbnail_url === 'string' ? data.thumbnail_url : null);
+          if (safeThumb) {
+            setCachedThumbnail(canonicalUrl, safeThumb);
+            thumbnailUrl = `/api/media-thumbnail?url=${encodedUrl}`;
+          }
           const dur = safePositiveNumber(data.duration);
           if (dur) {
             durationSec = dur;
@@ -698,16 +1075,49 @@ async function createApp() {
           const data = (await resp.json()) as Record<string, unknown>;
           if (typeof data.title === 'string' && data.title.trim()) title = data.title.trim();
           if (typeof data.author_name === 'string' && data.author_name.trim()) author = data.author_name.trim();
-          const safeThumb = isSafeHttpsUrl(typeof data.thumbnail_url === 'string' ? data.thumbnail_url : null);
-          if (safeThumb) thumbnailUrl = safeThumb;
+          const safeThumb = isAllowedThumbnailUrl(typeof data.thumbnail_url === 'string' ? data.thumbnail_url : null);
+          if (safeThumb) {
+            setCachedThumbnail(canonicalUrl, safeThumb);
+            thumbnailUrl = `/api/media-thumbnail?url=${encodedUrl}`;
+          }
           metadataSource = 'oembed';
+        }
+        // Supplement duration via yt-dlp when available
+        const scInfo = await fetchYtDlpInfo(canonicalUrl);
+        if (scInfo?.durationSec) {
+          durationSec = scInfo.durationSec;
+          durationSource = 'page';
+        }
+        if (!thumbnailUrl && scInfo?.thumbnail) {
+          const safeScThumb = isAllowedThumbnailUrl(scInfo.thumbnail);
+          if (safeScThumb) {
+            setCachedThumbnail(canonicalUrl, safeScThumb);
+            thumbnailUrl = `/api/media-thumbnail?url=${encodedUrl}`;
+          }
+        }
+      } else {
+        // Instagram, Twitter/X, Dailymotion, VK, AOL Video — extract real title, duration & thumbnail via yt-dlp
+        const info = await fetchYtDlpInfo(canonicalUrl);
+        if (info) {
+          if (info.title) title = info.title;
+          if (info.uploader) author = info.uploader;
+          if (info.durationSec) {
+            durationSec = info.durationSec;
+            durationSource = 'page';
+          }
+          const safeThumb = isAllowedThumbnailUrl(info.thumbnail);
+          if (safeThumb) {
+            setCachedThumbnail(canonicalUrl, safeThumb);
+            thumbnailUrl = `/api/media-thumbnail?url=${encodedUrl}`;
+          }
+          metadataSource = 'opengraph';
         }
       }
     } catch {
-      // Keep clean parsed fallback metadata if upstream lookup fails temporarily.
+      // keep fallback metadata
     }
 
-    res.json({
+    const resultPayload = {
       url: canonicalUrl,
       platform,
       platformLabel,
@@ -724,10 +1134,251 @@ async function createApp() {
       legacyEndpoints: buildLegacyEndpoints(encodedUrl),
       ...(tiktokDetails ? { tiktok: tiktokDetails } : {}),
       inspectedAt: new Date().toISOString(),
-    });
+    };
+
+    if (metadataSource !== 'parsed') {
+      setCachedInspect(canonicalUrl, resultPayload);
+    }
+
+    res.json(resultPayload);
   });
 
-  app.get('/api/tiktok-cover', async (req, res) => {
+  // --- Ad-free, Zero-Redirect Direct Server Download (yt-dlp + ffmpeg) ---
+  app.get('/api/direct-download', rateLimit(8), async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const rawFormat = typeof req.query.format === 'string' ? req.query.format.toLowerCase().trim() : 'mp3';
+    const rawBitrate = typeof req.query.bitrate === 'string' ? req.query.bitrate.trim() : '192';
+    const rawQuality = typeof req.query.quality === 'string' ? req.query.quality.trim() : '720p';
+    const clientTitle = typeof req.query.title === 'string' ? req.query.title.trim() : '';
+
+    const parsedInfo = parseAllowedVideoUrl(rawUrl);
+    if (!parsedInfo || !DIRECT_FORMATS.has(rawFormat)) {
+      res.status(400).json({ error: 'Tautan video atau format keluaran tidak valid.' });
+      return;
+    }
+
+    const bin = resolveYtDlpBin();
+    if (!bin) {
+      res.status(503).json({
+        error: 'Mesin unduh langsung (yt-dlp) belum terpasang di server ini.',
+      });
+      return;
+    }
+
+    if (!acquireFfmpegSlot()) {
+      res.status(429).json({
+        error: 'Server sedang memproses unduhan lain. Silakan tunggu beberapa detik lalu coba lagi.',
+      });
+      return;
+    }
+
+    const jobId = crypto.randomUUID();
+    const outputTemplate = path.resolve(TEMP_DIR, `dl-${jobId}.%(ext)s`);
+    const safeBitrate = AUDIO_BITRATES.has(rawBitrate) ? rawBitrate : '192';
+    const safeQuality = VIDEO_QUALITIES.has(rawQuality) ? rawQuality : '720p';
+    const canonicalUrl = parsedInfo.url.toString();
+
+    let released = false;
+    const producedFiles = () => {
+      try {
+        return fs
+          .readdirSync(TEMP_DIR)
+          .filter((name) => name.startsWith(`dl-${jobId}.`))
+          .map((name) => path.resolve(TEMP_DIR, name))
+          .filter((full) => full.startsWith(TEMP_DIR + path.sep));
+      } catch {
+        return [];
+      }
+    };
+
+    const cleanup = () => {
+      for (const f of producedFiles()) safeUnlink(f);
+      if (!released) {
+        released = true;
+        releaseFfmpegSlot();
+      }
+    };
+
+    try {
+      const cookiesFile = getOptionalCookiesFile();
+
+      // Determine exact real title first (if not already supplied cleanly)
+      let realTitle = clientTitle;
+      if (!realTitle || realTitle.startsWith('Video ') || realTitle.startsWith('Facebook Watch (')) {
+        const info = await fetchYtDlpInfo(canonicalUrl);
+        if (info?.title) {
+          realTitle = parsedInfo.platform === 'facebook' ? cleanFacebookTitle(info.title, info.uploader) : info.title;
+        }
+      }
+      if (!realTitle) realTitle = `${parsedInfo.platformLabel} Media`;
+
+      const args = [
+        '--no-playlist',
+        '--no-warnings',
+        '--no-progress',
+        '--max-filesize',
+        `${DIRECT_MAX_MB}M`,
+        '-o',
+        outputTemplate,
+      ];
+
+      if (cookiesFile) {
+        args.push('--cookies', cookiesFile);
+      }
+
+      if (rawFormat === 'mp3') {
+        args.push('-x', '--audio-format', 'mp3', '--audio-quality', `${safeBitrate}K`);
+      } else if (rawFormat === 'mp4') {
+        const maxH =
+          safeQuality === '1080p'
+            ? 1080
+            : safeQuality === '480p'
+              ? 480
+              : safeQuality === '360p'
+                ? 360
+                : 720;
+        args.push(
+          '-f',
+          `bestvideo[height<=${maxH}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxH}][ext=mp4]/best[ext=mp4]/best`,
+          '--merge-output-format',
+          'mp4'
+        );
+      } else if (rawFormat === 'webm') {
+        const maxH =
+          safeQuality === '1080p'
+            ? 1080
+            : safeQuality === '480p'
+              ? 480
+              : safeQuality === '360p'
+                ? 360
+                : 720;
+        args.push(
+          '-f',
+          `bestvideo[height<=${maxH}][ext=webm]+bestaudio[ext=webm]/best[height<=${maxH}]/best`,
+          '--remux-video',
+          'webm'
+        );
+      }
+
+      // `--` prevents URL from ever being parsed as a CLI option
+      args.push('--', canonicalUrl);
+
+      await execFileAsync(bin, args, {
+        timeout: FFMPEG_TIMEOUT_MS,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+
+      const files = producedFiles();
+      const targetFile =
+        files.find((f) => f.toLowerCase().endsWith(`.${rawFormat}`)) || files[0];
+
+      if (!targetFile || !fs.existsSync(targetFile)) {
+        cleanup();
+        res.status(404).json({
+          error: `Video melebihi batas ukuran langsung (${DIRECT_MAX_MB} MB) atau tidak tersedia dalam format ini.`,
+        });
+        return;
+      }
+
+      const finalExt = path.extname(targetFile).replace('.', '').toLowerCase() || rawFormat;
+      const stat = fs.statSync(targetFile);
+      const fname = sanitizeTitleFilename(realTitle, finalExt);
+
+      res.setHeader('Content-Type', MIME_BY_FORMAT[finalExt] || 'application/octet-stream');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Content-Disposition', fname.header);
+      res.setHeader('X-Download-Filename', encodeURIComponent(fname.display));
+      res.setHeader('X-Download-Size', String(stat.size));
+
+      const stream = fs.createReadStream(targetFile);
+      stream.on('error', () => {
+        cleanup();
+        if (!res.headersSent) res.status(500).json({ error: 'Gagal mengirim file hasil unduhan.' });
+      });
+      res.on('finish', cleanup);
+      res.on('close', cleanup);
+      stream.pipe(res);
+    } catch (err) {
+      cleanup();
+      const stderrText =
+        err && typeof err === 'object' && 'stderr' in err ? String((err as { stderr?: unknown }).stderr || '') : '';
+      const message = err instanceof Error ? err.message : '';
+      const combined = `${stderrText}\n${message}`;
+
+      if (/Sign in to confirm|not a bot/i.test(combined)) {
+        res.status(503).json({
+          code: 'YOUTUBE_BOT_GATE',
+          error:
+            'YouTube meminta verifikasi bot untuk IP server cloud ini sehingga unduhan langsung sementara tertahan. Untuk mengaktifkan unduhan YouTube langsung 100% bebas iklan di Render, tambahkan variabel YOUTUBE_COOKIES_BASE64 di dashboard Render.',
+        });
+        return;
+      }
+      if (/File is larger than max-filesize/i.test(combined)) {
+        res.status(413).json({
+          error: `Ukuran file melebihi batas unduhan langsung server (${DIRECT_MAX_MB} MB). Coba pilih resolusi lebih ringan atau format MP3.`,
+        });
+        return;
+      }
+      res.status(502).json({
+        error: 'Gagal mengambil stream langsung dari sumber video. Pastikan tautan bersifat publik dan coba lagi.',
+      });
+    }
+  });
+
+  // Secure cached thumbnail proxy so Facebook/Instagram/X/etc. thumbnails always render in browser
+  app.get('/api/media-thumbnail', rateLimit(40), async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    const parsedInfo = parseAllowedVideoUrl(rawUrl);
+    if (!parsedInfo) {
+      res.status(400).end();
+      return;
+    }
+
+    const canonicalUrl = parsedInfo.url.toString();
+    let imgUrl = getCachedThumbnail(canonicalUrl);
+
+    if (!imgUrl) {
+      const info = await fetchYtDlpInfo(canonicalUrl);
+      const safe = isAllowedThumbnailUrl(info?.thumbnail);
+      if (safe) {
+        setCachedThumbnail(canonicalUrl, safe);
+        imgUrl = safe;
+      }
+    }
+
+    if (!imgUrl) {
+      res.status(404).end();
+      return;
+    }
+
+    try {
+      const upstream = await fetch(imgUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!upstream.ok || !upstream.body) {
+        res.status(502).end();
+        return;
+      }
+      const contentType = upstream.headers.get('content-type') || '';
+      if (!contentType.startsWith('image/')) {
+        res.status(502).end();
+        return;
+      }
+      const contentLen = Number(upstream.headers.get('content-length') || 0);
+      if (contentLen > 6 * 1024 * 1024) {
+        res.status(413).end();
+        return;
+      }
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(502).end();
+    }
+  });
+
+  app.get('/api/tiktok-cover', rateLimit(40), async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const parsed = parseTikTokUrl(rawUrl);
     if (!parsed) {
@@ -759,14 +1410,15 @@ async function createApp() {
       }
 
       res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
       Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
     } catch {
       if (!res.headersSent) res.status(502).end();
     }
   });
 
-  app.get('/api/tiktok-download', async (req, res) => {
+  // Uses REAL TikTok video title as downloaded filename!
+  app.get('/api/tiktok-download', rateLimit(12), async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const rawType = typeof req.query.type === 'string' ? req.query.type.trim() : 'play';
     const rawBitrate = typeof req.query.bitrate === 'string' ? req.query.bitrate.trim() : '';
@@ -808,65 +1460,94 @@ async function createApp() {
         return;
       }
 
+      const contentLenHeader = Number(upstream.headers.get('content-length') || 0);
+      if (contentLenHeader > TIKTOK_MAX_DOWNLOAD_MB * 1024 * 1024) {
+        res.status(413).json({
+          error: `Ukuran media melebihi batas kuota proxy (${TIKTOK_MAX_DOWNLOAD_MB} MB) untuk menjaga stabilitas server.`,
+        });
+        return;
+      }
+
       const isAudio = rawType === 'music';
-      const safeId = data.id && /^\d{5,30}$/.test(data.id) ? data.id : 'video';
-      const suffix = rawType === 'hdplay' ? 'hd' : rawType === 'wmplay' ? 'wm' : rawType === 'music' ? 'audio' : 'nowm';
       const ext = isAudio ? 'mp3' : 'mp4';
-      const downloadName = sanitizeDownloadName(`tiktok-${safeId}-${suffix}`, ext);
+      const rawTitle =
+        isAudio && data.music_info?.title
+          ? data.music_info.title
+          : data.title || `TikTok ${data.id || 'video'}`;
+      const fname = sanitizeTitleFilename(rawTitle, ext);
 
       if (isAudio && AUDIO_BITRATES.has(rawBitrate)) {
+        if (!acquireFfmpegSlot()) {
+          res.status(429).json({
+            error: 'Server sedang memproses konversi audio/video lain. Silakan tunggu beberapa detik lalu coba lagi.',
+          });
+          return;
+        }
+
         const tmpIn = path.resolve(TEMP_DIR, `tik-in-${crypto.randomUUID()}.mp3`);
         const tmpOut = path.resolve(TEMP_DIR, `tik-out-${crypto.randomUUID()}.mp3`);
+        let released = false;
+        const cleanup = () => {
+          safeUnlink(tmpIn);
+          safeUnlink(tmpOut);
+          if (!released) {
+            released = true;
+            releaseFfmpegSlot();
+          }
+        };
+
         try {
           const buf = Buffer.from(await upstream.arrayBuffer());
-          if (buf.length > 60 * 1024 * 1024) throw new Error('File terlalu besar');
+          if (buf.length > TIKTOK_MAX_AUDIO_REENCODE_MB * 1024 * 1024) {
+            cleanup();
+            res.status(413).json({
+              error: `Audio terlalu besar untuk konversi ulang bitrate (maks ${TIKTOK_MAX_AUDIO_REENCODE_MB} MB). Pilih opsi "Asli" untuk unduhan langsung.`,
+            });
+            return;
+          }
           fs.writeFileSync(tmpIn, buf);
           await execFileAsync(
             'ffmpeg',
-            ['-y', '-i', tmpIn, '-vn', '-codec:a', 'libmp3lame', '-b:a', `${rawBitrate}k`, '-ar', '44100', tmpOut],
+            ['-y', '-threads', String(FFMPEG_THREADS), '-i', tmpIn, '-vn', '-codec:a', 'libmp3lame', '-b:a', `${rawBitrate}k`, '-ar', '44100', tmpOut],
             { timeout: 180_000 }
           );
           const stat = fs.statSync(tmpOut);
+          const reName = sanitizeTitleFilename(`${rawTitle} (${rawBitrate}kbps)`, 'mp3');
           res.setHeader('Content-Type', 'audio/mpeg');
           res.setHeader('Content-Length', String(stat.size));
-          res.setHeader(
-            'Content-Disposition',
-            `attachment; filename="${sanitizeDownloadName(`tiktok-${safeId}-${rawBitrate}kbps`, 'mp3')}"`
-          );
+          res.setHeader('Content-Disposition', reName.header);
           const stream = fs.createReadStream(tmpOut);
-          const cleanup = () => {
-            safeUnlink(tmpIn);
-            safeUnlink(tmpOut);
-          };
+          stream.on('error', () => {
+            cleanup();
+            if (!res.headersSent) res.status(500).json({ error: 'Gagal mengirim audio.' });
+          });
           res.on('finish', cleanup);
           res.on('close', cleanup);
           stream.pipe(res);
           return;
         } catch {
-          safeUnlink(tmpIn);
-          safeUnlink(tmpOut);
-          res.status(500).json({ error: 'Gagal memproses ulang bitrate MP3 TikTok.' });
+          cleanup();
+          if (!res.headersSent) res.status(500).json({ error: 'Gagal memproses ulang bitrate MP3 TikTok.' });
           return;
         }
       }
 
       const contentType = isAudio ? 'audio/mpeg' : 'video/mp4';
-      const contentLen = upstream.headers.get('content-length');
       res.setHeader('Content-Type', contentType);
-      if (contentLen) res.setHeader('Content-Length', contentLen);
-      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      if (contentLenHeader > 0) res.setHeader('Content-Length', String(contentLenHeader));
+      res.setHeader('Content-Disposition', fname.header);
       Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
     } catch {
       if (!res.headersSent) res.status(502).json({ error: 'Terjadi kendala saat mengunduh media TikTok.' });
     }
   });
 
-  app.post('/api/probe-file', (req, res) => {
+  app.post('/api/probe-file', rateLimit(12), (req, res) => {
     upload.single('file')(req, res, async (uploadErr) => {
       if (uploadErr) {
         const message =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
-            ? 'Ukuran file melebihi batas maksimal 250 MB.'
+            ? `Ukuran file melebihi batas maksimal ${MAX_UPLOAD_MB} MB.`
             : uploadErr.message || 'Gagal membaca file media.';
         res.status(400).json({ error: message });
         return;
@@ -918,12 +1599,28 @@ async function createApp() {
     });
   });
 
-  app.post('/api/convert-file', (req, res) => {
+  app.post('/api/convert-file', rateLimit(6), (req, res) => {
+    if (!acquireFfmpegSlot()) {
+      res.status(429).json({
+        error: 'Server sedang memproses konversi lain (mode hemat RAM Render). Silakan tunggu sebentar lalu coba lagi.',
+      });
+      return;
+    }
+
+    let released = false;
+    const releaseOnce = () => {
+      if (!released) {
+        released = true;
+        releaseFfmpegSlot();
+      }
+    };
+
     upload.single('file')(req, res, async (uploadErr) => {
       if (uploadErr) {
+        releaseOnce();
         const message =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
-            ? 'Ukuran file melebihi batas maksimal 250 MB.'
+            ? `Ukuran file melebihi batas maksimal ${MAX_UPLOAD_MB} MB.`
             : uploadErr.message || 'Gagal mengunggah file media.';
         res.status(400).json({ error: message });
         return;
@@ -931,6 +1628,7 @@ async function createApp() {
 
       const file = req.file;
       if (!file) {
+        releaseOnce();
         res.status(400).json({ error: 'Pilih file audio atau video terlebih dahulu.' });
         return;
       }
@@ -938,6 +1636,7 @@ async function createApp() {
       const inputPath = path.resolve(file.path);
       if (!inputPath.startsWith(TEMP_DIR + path.sep)) {
         safeUnlink(inputPath);
+        releaseOnce();
         res.status(400).json({ error: 'Lokasi file tidak valid.' });
         return;
       }
@@ -949,6 +1648,7 @@ async function createApp() {
 
       if (!OUTPUT_FORMATS.has(format)) {
         safeUnlink(inputPath);
+        releaseOnce();
         res.status(400).json({ error: 'Format keluaran tidak didukung.' });
         return;
       }
@@ -961,11 +1661,12 @@ async function createApp() {
       const outputPath = path.resolve(TEMP_DIR, `out-${crypto.randomUUID()}.${format}`);
       if (!outputPath.startsWith(TEMP_DIR + path.sep)) {
         safeUnlink(inputPath);
+        releaseOnce();
         res.status(400).json({ error: 'Lokasi keluaran tidak valid.' });
         return;
       }
 
-      const args: string[] = ['-y', '-i', inputPath];
+      const args: string[] = ['-y', '-threads', String(FFMPEG_THREADS), '-i', inputPath];
 
       if (format === 'mp3') {
         args.push('-vn', '-codec:a', 'libmp3lame', '-b:a', `${safeBitrate}k`, '-ar', '44100');
@@ -1005,8 +1706,14 @@ async function createApp() {
 
       args.push(outputPath);
 
+      const cleanup = () => {
+        safeUnlink(inputPath);
+        safeUnlink(outputPath);
+        releaseOnce();
+      };
+
       try {
-        await execFileAsync('ffmpeg', args, { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
+        await execFileAsync('ffmpeg', args, { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 });
 
         if (!fs.existsSync(outputPath)) {
           throw new Error('Berkas keluaran gagal dibuat.');
@@ -1014,19 +1721,15 @@ async function createApp() {
 
         const stat = fs.statSync(outputPath);
         const baseName = path.basename(file.originalname || 'media', path.extname(file.originalname || ''));
-        const downloadName = sanitizeDownloadName(baseName, format);
+        const fname = sanitizeTitleFilename(baseName, format);
 
         res.setHeader('Content-Type', MIME_BY_FORMAT[format] || 'application/octet-stream');
         res.setHeader('Content-Length', String(stat.size));
-        res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
-        res.setHeader('X-Converted-Filename', downloadName);
+        res.setHeader('Content-Disposition', fname.header);
+        res.setHeader('X-Converted-Filename', fname.ascii);
         res.setHeader('X-Converted-Size', String(stat.size));
 
         const readStream = fs.createReadStream(outputPath);
-        const cleanup = () => {
-          safeUnlink(inputPath);
-          safeUnlink(outputPath);
-        };
         readStream.on('error', () => {
           cleanup();
           if (!res.headersSent) {
@@ -1037,21 +1740,20 @@ async function createApp() {
         res.on('close', cleanup);
         readStream.pipe(res);
       } catch (err) {
-        safeUnlink(inputPath);
-        safeUnlink(outputPath);
+        cleanup();
         const detail = err instanceof Error ? err.message : '';
         res.status(500).json({
           error: detail.includes('Invalid data')
             ? 'File media tidak valid atau rusak sehingga tidak dapat dikonversi.'
-            : 'Proses konversi FFmpeg gagal atau melebihi batas waktu. Coba profil Hemat Pintar untuk file berdurasi sangat panjang.',
+            : 'Proses konversi FFmpeg gagal atau melebihi batas waktu. Coba profil Hemat Pintar atau format audio MP3 untuk file panjang.',
         });
       }
     });
   });
 
   if (process.env.NODE_ENV === 'production') {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    const distPath = resolveDistDir();
+    app.use(express.static(distPath, { maxAge: '1h' }));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
@@ -1064,9 +1766,19 @@ async function createApp() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`KlipKonvert server running on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `KlipKonvert running on http://0.0.0.0:${PORT} (freeTierSafe=${FREE_TIER_SAFE}, ytDlp=${Boolean(resolveYtDlpBin())}, maxUploadMb=${MAX_UPLOAD_MB})`
+    );
   });
+
+  const shutdown = () => {
+    clearInterval(sweepTimer);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 createApp().catch((err) => {
