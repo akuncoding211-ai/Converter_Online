@@ -1,0 +1,6 @@
+{
+  "name": "KlipKonvert",
+  "description": "Aplikasi konverter YouTube & Facebook cepat ke MP3, MP4, dan WEBM dengan integrasi API Fast YouTube to MP3 Converter serta konversi file media langsung via FFmpeg.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
